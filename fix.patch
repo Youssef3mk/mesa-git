@@ -1,0 +1,259 @@
+From f97d9cc460fbe4795360675d23561eff809d2ea5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Fr=C3=A9d=C3=A9ric=20Mah=C3=A9?= <frederic.mahe@cirad.fr>
+Date: Sat, 21 Nov 2026 10:26:53 +0000
+Subject: [PATCH 1/3] nv50/ir: don't fold 64-bit constant buffer loads into ALU
+ ops on Fermi
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On Fermi (GF1xx), 64-bit ALU instructions (DADD, DMUL, DSET, ...) with a
+c[] operand only get the high 32 bits of the value: the low word reads
+as zero. 64-bit loads (LD.64 c[]) are fine. So every double or int64
+uniform whose low 32 bits are not zero is wrong when the compiler folds
+its load into the instruction, e.g. `u != lit` with u = 1e54 reads
+0x4b24e18700000000 instead of 0x4b24e1878814c9ce.
+
+Keep 64-bit constant buffer loads as separate loads before GK104.
+
+Found on a Quadro 600 (GF108). Full piglit quick run (45295 tests,
+GBM) with Mesa main 1757844ab6 with and without this patch: 3548
+tests go from fail to pass (all arb_vertex_attrib_64bit and glsl-4.20
+vs_in tests, which compare double attributes with double uniforms,
+plus arb_gpu_shader_fp64, glsl-4.00/4.10 and arb_gpu_shader_int64
+tests), no regressions.
+Same result on an NVS 315 (GF119).
+
+Cc: mesa-stable
+Generated-by: LLM
+Signed-off-by: Frédéric Mahé <frederic.mahe@cirad.fr>
+---
+ src/gallium/drivers/nouveau/codegen/nv50_ir_target_nvc0.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_target_nvc0.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir_target_nvc0.cpp
+index 37cea5d280b1..e3a6e01397fd 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_target_nvc0.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_target_nvc0.cpp
+@@ -367,6 +367,12 @@ TargetNVC0::insnCanLoad(const Instruction *i, int s,
+    // indirect loads can only be done by OP_LOAD/VFETCH/INTERP on nvc0
+    if (ld->src(0).isIndirect(0))
+       return false;
++   // On Fermi, 64-bit ALU instructions (DADD, DMUL, DFMA, DSET, ...) only
++   // get the high 32 bits of a 64-bit c[] operand; the low word reads as 0.
++   // Keep 64-bit constant buffer loads as separate loads there.
++   if (sf == FILE_MEMORY_CONST && typeSizeof(ld->dType) == 8 &&
++       getChipset() < NVISA_GK104_CHIPSET)
++      return false;
+    // these are implemented using shf.r and shf.l which can't load consts
+    if ((i->op == OP_SHL || i->op == OP_SHR) && typeSizeof(i->sType) == 8 &&
+        sf == FILE_MEMORY_CONST)
+-- 
+GitLab
+
+
+From 5eef7e3f37e65f338e3baaad2f6f1bb2b90e6e28 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Fr=C3=A9d=C3=A9ric=20Mah=C3=A9?= <frederic.mahe@cirad.fr>
+Date: Sat, 21 Nov 2026 13:09:52 +0000
+Subject: [PATCH 2/3] nv50/ir: let RA spill constrained values as a last resort
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+insertConstraintMove() and insertConstraintMoves() mark the values
+around register constraints as noSpill, so they can never be spilled.
+In 64-bit integer code nearly every operation splits its 64-bit sources
+into halves, so many long-lived 64-bit values end up marked: in a
+vector-by-scalar division the scalar divisor, split again for every
+component, lives for ~700 instructions.  Once the remaining candidates
+are only such values and spill temporaries, the allocator gives up:
+
+  ERROR: no viable spill candidates left
+  nvc0_program_translate:660 - shader translation failed: -4
+
+Keep the rule as a preference instead: mark these values noSpillHint,
+give them an infinite spill weight as before, but remember their real
+weight and pick the best of them only when nothing else can be spilled.
+Shaders that allocate today are not affected; only ones that would fail
+now spill one of these values.
+
+Fixes all 57 piglit arb_gpu_shader_int64 tests that failed this way on a
+Quadro 600 (GF108): {vs,tcs,gs,fs,cs}-op-{div,mod} of a 64-bit vector by a
+64-bit scalar, and fs-shift-vector-by-{scalar,vector}.
+Same result on an NVS 315 (GF119).
+
+Cc: mesa-stable
+Generated-by: LLM
+Signed-off-by: Frédéric Mahé <frederic.mahe@cirad.fr>
+---
+ .../drivers/nouveau/codegen/nv50_ir.cpp       |  2 ++
+ src/gallium/drivers/nouveau/codegen/nv50_ir.h |  1 +
+ .../drivers/nouveau/codegen/nv50_ir_ra.cpp    | 24 +++++++++++++++----
+ 3 files changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir.cpp
+index 766ce046f759..cebb6409766f 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir.cpp
+@@ -227,6 +227,7 @@ LValue::LValue(Function *fn, DataFile file)
+    compound = 0;
+    ssa = 0;
+    noSpill = 0;
++   noSpillHint = 0;
+ 
+    fn->add(this, this->id);
+ }
+@@ -243,6 +244,7 @@ LValue::LValue(Function *fn, LValue *lval)
+    compound = 0;
+    ssa = 0;
+    noSpill = 0;
++   noSpillHint = 0;
+ 
+    fn->add(this, this->id);
+ }
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir.h b/src/gallium/drivers/nouveau/codegen/nv50_ir.h
+index 3e9d3b59c857..1a856caa71a9 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir.h
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir.h
+@@ -784,6 +784,7 @@ public:
+    unsigned compound : 1; // used by RA, value involved in split/merge
+    unsigned ssa      : 1;
+    unsigned noSpill  : 1; // do not spill (e.g. if spill temporary already)
++   unsigned noSpillHint : 1; // avoid spilling unless nothing else can be
+ };
+ 
+ class Symbol : public Value
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_ra.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir_ra.cpp
+index ea80acdf4405..d4e39afdcf56 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_ra.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_ra.cpp
+@@ -664,6 +664,7 @@ private:
+       int32_t reg;
+ 
+       float weight;
++      float hintWeight; // spill weight of a noSpillHint value
+ 
+       // list pointers for simplify() phase
+       RIG_Node *next;
+@@ -806,6 +807,7 @@ GCRA::RIG_Node::init(const RegisterSet& regs, LValue *lval)
+       reg = regs.idToUnits(lval);
+ 
+    weight = std::numeric_limits<float>::infinity();
++   hintWeight = std::numeric_limits<float>::infinity();
+    degree = 0;
+    maxReg = regs.getFileSize(f);
+    // On nv50, we lose a bit of gpr encoding when there's an embedded
+@@ -1223,8 +1225,11 @@ GCRA::calculateSpillWeights()
+          for (ValueDef *def : mergedDefs(val))
+             rc += def->get()->refCount();
+ 
+-         nodes[i].weight =
+-            (float)rc * (float)rc / (float)nodes[i].livei.extent();
++         const float w = (float)rc * (float)rc / (float)nodes[i].livei.extent();
++         if (val->noSpillHint)
++            nodes[i].hintWeight = w;
++         else
++            nodes[i].weight = w;
+       }
+ 
+       if (nodes[i].degree < nodes[i].degreeLimit) {
+@@ -1304,6 +1309,17 @@ GCRA::simplify()
+                bestMaxReg = it->maxReg;
+             }
+          }
++         if (isinf(bestScore)) {
++            // Only values we prefer not to spill are left: take the best
++            // of those rather than failing the whole shader.
++            for (RIG_Node *it = hi.next; it != &hi; it = it->next) {
++               float score = it->hintWeight / (float)it->degree;
++               if (score < bestScore) {
++                  best = it;
++                  bestScore = score;
++               }
++            }
++         }
+          if (isinf(bestScore)) {
+             ERROR("no viable spill candidates left\n");
+             return false;
+@@ -2403,7 +2419,7 @@ RegAlloc::InsertConstraintsPass::insertConstraintMove(Instruction *cst, int s)
+    cst->setSrc(s, mov->getDef(0));
+    cst->bb->insertBefore(cst, mov);
+ 
+-   cst->getDef(0)->asLValue()->noSpill = 1; // doesn't help
++   cst->getDef(0)->asLValue()->noSpillHint = 1;
+ }
+ 
+ // Insert extra moves so that, if multiple register constraints on a value are
+@@ -2445,7 +2461,7 @@ RegAlloc::InsertConstraintsPass::insertConstraintMoves()
+             cst->setDef(d, mov->getSrc(0));
+             cst->bb->insertAfter(cst, mov);
+ 
+-            cst->getSrc(0)->asLValue()->noSpill = 1;
++            cst->getSrc(0)->asLValue()->noSpillHint = 1;
+          }
+       } else
+       if (cst->op == OP_MERGE || cst->op == OP_UNION) {
+-- 
+GitLab
+
+
+From 7ff830cad3f9028e67d9288dd4e905b0d43f1615 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Fr=C3=A9d=C3=A9ric=20Mah=C3=A9?= <frederic.mahe@cirad.fr>
+Date: Sat, 21 Nov 2026 13:54:10 +0000
+Subject: [PATCH 3/3] nv50/ir: handle unpack_32_2x16_split_{x,y}
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Since the unpack_half_2x16 lowering emits f2f32 of the two halves of an
+unpack_32_2x16 instead of unpack_half_2x16_split_{x,y}, every shader
+using unpackHalf2x16() reaches the "unknown nir_op" assertion (or fails
+to compile in release builds):
+
+  ERROR: unknown nir_op unpack_32_2x16_split_y
+
+Implement both opcodes as a conversion to U16 of the low half, and of
+the source shifted right by 16 for the high half.  The f2f32 from F16
+that follows is already handled.
+
+Fixes piglit arb_shading_language_packing and glsl-es-3.00
+{vs,fs}-unpackHalf2x16 on a Quadro 600 (GF108).
+The fixed tests also pass on an NVS 315 (GF119) and a GeForce 210
+(GT218, nv50).
+
+Fixes: 609c46cf2399 ("nir/lower_alu_width: emit f2f32 for unpack_half_2x16")
+Cc: mesa-stable
+Generated-by: LLM
+Signed-off-by: Frédéric Mahé <frederic.mahe@cirad.fr>
+---
+ .../drivers/nouveau/codegen/nv50_ir_from_nir.cpp   | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/gallium/drivers/nouveau/codegen/nv50_ir_from_nir.cpp b/src/gallium/drivers/nouveau/codegen/nv50_ir_from_nir.cpp
+index f74f0cbf066f..1e1a9b42ec45 100644
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_from_nir.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_from_nir.cpp
+@@ -2774,6 +2774,20 @@ Converter::visit(nir_alu_instr *insn)
+       mkOp1(OP_SPLIT, dType, newDefs[0], getSrc(&insn->src[0]))->setDef(1, newDefs[1]);
+       break;
+    }
++   case nir_op_unpack_32_2x16_split_x: {
++      DEFAULT_CHECKS;
++      LValues &newDefs = convert(&insn->def);
++      mkCvt(OP_CVT, TYPE_U16, newDefs[0], TYPE_U32, getSrc(&insn->src[0]));
++      break;
++   }
++   case nir_op_unpack_32_2x16_split_y: {
++      DEFAULT_CHECKS;
++      LValues &newDefs = convert(&insn->def);
++      Value *tmp = getSSA();
++      mkOp2(OP_SHR, TYPE_U32, tmp, getSrc(&insn->src[0]), loadImm(NULL, 16));
++      mkCvt(OP_CVT, TYPE_U16, newDefs[0], TYPE_U32, tmp);
++      break;
++   }
+    case nir_op_unpack_64_2x32_split_x: {
+       LValues &newDefs = convert(&insn->def);
+       mkOp1(OP_SPLIT, dType, newDefs[0], getSrc(&insn->src[0]))->setDef(1, getSSA());
+-- 
+GitLab
+

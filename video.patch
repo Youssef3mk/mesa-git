@@ -2,7 +2,7 @@ From 1fcec6d3eabe0c088415e02ff8cee794f1cf0ad6 Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Sat, 17 Oct 2026 21:34:24 +0200
-Subject: [PATCH 1/8] nouveau: keep H.264 references in the same VP slot
+Subject: [PATCH 01/15] nouveau: keep H.264 references in the same VP slot
 
 VP3 to VP5 identify reference pictures by their slot (fifo_idx), and the
 motion vectors stored with each picture refer to those slots. ffmpeg
@@ -101,7 +101,7 @@ From 9e5239137916256806de33420890d894d535aa80 Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Sat, 17 Oct 2026 21:34:25 +0200
-Subject: [PATCH 2/8] nouveau: wait for the video engines before destroying a
+Subject: [PATCH 02/15] nouveau: wait for the video engines before destroying a
  vp3 decoder
 
 Destroying a decoder while the engines are still busy leaves the channel
@@ -157,7 +157,7 @@ From f31fd5c386a726cc1b051c1f878949291678393b Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Mon, 2 Nov 2026 13:37:31 +0100
-Subject: [PATCH 3/8] nvc0: accept tiled modifiers for planar YUV formats
+Subject: [PATCH 03/15] nvc0: accept tiled modifiers for planar YUV formats
 
 nvc0 derives the storage type of a modifier from the block size of the
 format, which planar YUV formats don't have, so it accepts only LINEAR
@@ -233,7 +233,8 @@ From 81a79f24b00e676c1f51adcf8d0e1bfe706f8947 Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Wed, 25 Nov 2026 15:59:57 +0100
-Subject: [PATCH 4/8] nouveau: add a start code to vc1 simple and main pictures
+Subject: [PATCH 04/15] nouveau: add a start code to vc1 simple and main
+ pictures
 
 VP3 to VP5's BSP expects a start code in front of each VC-1 picture. The
 VA frontend only adds one for Advanced profile, so Simple and Main
@@ -293,7 +294,7 @@ From 3af5cb8a121dd8202710d8408fe5b364471bbcfd Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Wed, 25 Nov 2026 15:59:58 +0100
-Subject: [PATCH 5/8] nouveau: pick the vc1 microcode for each picture type
+Subject: [PATCH 05/15] nouveau: pick the vc1 microcode for each picture type
 
 nouveau loads vuc-vc1-0 for every VC-1 picture. NVIDIA's driver loads
 vuc-vc1-1 for fields and vuc-vc1-2 for interlaced frames: with the
@@ -679,7 +680,7 @@ From 3e464d2da515aa5ad33ba503490b4dca8f826051 Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Wed, 25 Nov 2026 21:38:20 +0100
-Subject: [PATCH 6/8] nouveau: report the size of exported buffers
+Subject: [PATCH 06/15] nouveau: report the size of exported buffers
 
 nouveau_screen_bo_get_handle never set whandle->size, so
 vaExportSurfaceHandle gave every object a size of 0. GStreamer's VA
@@ -713,7 +714,7 @@ From 1f2b23a0006e737c3873a30d1f57210c19094a7f Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Thu, 26 Nov 2026 10:09:24 +0100
-Subject: [PATCH 7/8] nouveau: don't advertise H.264 High 10, 4:2:2 and 4:4:4
+Subject: [PATCH 07/15] nouveau: don't advertise H.264 High 10, 4:2:2 and 4:4:4
 
 The VP2 to VP5 decoders only handle 8-bit 4:2:0 H.264: they take NV12
 surfaces only and never read the bit depth or chroma format. Both
@@ -764,7 +765,7 @@ From 2d388360a9d64dfd8bc96d0d8c9a32f7faeecdb8 Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Fri, 27 Nov 2026 18:51:12 +0100
-Subject: [PATCH 8/8] nouveau: give the vc1 vp the picture height
+Subject: [PATCH 08/15] nouveau: give the vc1 vp the picture height
 
 The VC-1 VP parameters take the macroblock-aligned height, while NVIDIA's
 driver passes the picture height there, 1080 for a 1920x1080 stream. When
@@ -794,6 +795,645 @@ index 63264a79d052..fc70b4f47f38 100644
     vc->unk0c = vc->unk10 = mb(dec->base.width)<<4; // Stride
     vc->pad = vc->pad2 = 0;
     nouveau_vp3_inter_sizes(dec, 1, &ring, &vc->bucket_size, &vc->inter_ring_data_size);
+-- 
+GitLab
+
+
+From 06cc5acb0e8ffb83c3b4f7c720fc53d525204e6d Mon Sep 17 00:00:00 2001
+From: Francesco Stimola
+ <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
+Date: Sat, 28 Nov 2026 14:16:49 +0100
+Subject: [PATCH 09/15] frontends/va: don't transpose mpeg2 quantiser matrices
+
+VA-API passes the MPEG-2 quantiser matrices in zigzag scan order.
+reverse_inverse_zscan turned them into column order instead of the raster
+order of the picture description, so drivers got the transposed matrix.
+The default intra matrix is nearly symmetric, which kept the error small;
+asymmetric matrices from the stream decode visibly wrong.
+
+Use vl_zscan_normal to put the matrices back in raster order, the order
+the VDPAU frontend already passes.
+
+Fixes: d507bcdcf26b ("st/va: reverse qt matrix back to its original order")
+Cc: mesa-stable
+Generated-by: LLM
+---
+ src/gallium/frontends/va/picture_mpeg12.c | 28 ++++++-----------------
+ 1 file changed, 7 insertions(+), 21 deletions(-)
+
+diff --git a/src/gallium/frontends/va/picture_mpeg12.c b/src/gallium/frontends/va/picture_mpeg12.c
+index daf95f7403c6..68cc50601cbb 100644
+--- a/src/gallium/frontends/va/picture_mpeg12.c
++++ b/src/gallium/frontends/va/picture_mpeg12.c
+@@ -26,19 +26,7 @@
+  **************************************************************************/
+ 
+ #include "va_private.h"
+-
+-const int reverse_inverse_zscan[] =
+-{
+-   /* Reverse inverse z scan pattern */
+-    0,  2,  3,  9, 10, 20, 21, 35,
+-    1,  4,  8, 11, 19, 22, 34, 36,
+-    5,  7, 12, 18, 23, 33, 37, 48,
+-    6, 13, 17, 24, 32, 38, 47, 49,
+-   14, 16, 25, 31, 39, 46, 50, 57,
+-   15, 26, 30, 40, 45, 51, 56, 58,
+-   27, 29, 41, 44, 52, 55, 59, 62,
+-   28, 42, 43, 53, 54, 60, 61, 63,
+-};
++#include "util/vl_zscan_data.h"
+ 
+ void vlVaHandlePictureParameterBufferMPEG12(vlVaDriver *drv, vlVaContext *context, vlVaBuffer *buf)
+ {
+@@ -84,22 +72,20 @@ void vlVaHandleIQMatrixBufferMPEG12(vlVaContext *context, vlVaBuffer *buf)
+ 
+    assert(buf->size >= sizeof(VAIQMatrixBufferMPEG2) && buf->num_elements == 1);
+    if (mpeg2->load_intra_quantiser_matrix) {
+-      /* The quantiser matrix that VAAPI provides has been applied
+-         with inverse z-scan. However, what we expect in MPEG2
+-         picture description is the original order. Therefore,
+-         we need to reverse it back to its original order.
++      /* VA-API gives the quantiser matrices in zigzag scan order, the
++         MPEG2 picture description has them in raster order.
+       */
+       for (int i = 0; i < 64; i++)
+-         temp_intra_matrix[i] =
+-            mpeg2->intra_quantiser_matrix[reverse_inverse_zscan[i]];
++         temp_intra_matrix[vl_zscan_normal[i]] =
++            mpeg2->intra_quantiser_matrix[i];
+       context->desc.mpeg12.intra_matrix = temp_intra_matrix;
+    } else
+       context->desc.mpeg12.intra_matrix = NULL;
+ 
+    if (mpeg2->load_non_intra_quantiser_matrix) {
+       for (int i = 0; i < 64; i++)
+-         temp_nonintra_matrix[i] =
+-            mpeg2->non_intra_quantiser_matrix[reverse_inverse_zscan[i]];
++         temp_nonintra_matrix[vl_zscan_normal[i]] =
++            mpeg2->non_intra_quantiser_matrix[i];
+       context->desc.mpeg12.non_intra_matrix = temp_nonintra_matrix;
+    } else
+       context->desc.mpeg12.non_intra_matrix = NULL;
+-- 
+GitLab
+
+
+From 3fe47979bfa779001a467bbb68bfbed2f38d2270 Mon Sep 17 00:00:00 2001
+From: Francesco Stimola
+ <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
+Date: Sat, 28 Nov 2026 14:28:39 +0100
+Subject: [PATCH 10/15] frontends/va: recreate the h264 decoder only for more
+ references
+
+A new SPS with a different num_ref_frames destroys the decoder and
+creates it again, also when it asks for fewer references than the
+decoder already has room for. That costs a teardown and a reallocation
+at every splice between streams with different reference counts.
+
+Only recreate the decoder when the stream needs more references than it
+was created for, the case f21d6e18bc3f ("frontend/va: Create decoder
+once the max_references is updated") was about.
+
+The same change is in Twilight0's mesa-aliveos:
+https://github.com/Twilight0/mesa-aliveos/blob/0f09d3a147/0003-nouveau-vaapi-vp4-fix-teardown-sync-and-m2mf-bounds.patch
+
+Generated-by: LLM
+---
+ src/gallium/frontends/va/picture_h264.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/frontends/va/picture_h264.c b/src/gallium/frontends/va/picture_h264.c
+index 533d8f63866d..ada3e73a14bd 100644
+--- a/src/gallium/frontends/va/picture_h264.c
++++ b/src/gallium/frontends/va/picture_h264.c
+@@ -120,7 +120,8 @@ void vlVaHandlePictureParameterBufferH264(vlVaDriver *drv, vlVaContext *context,
+       h264->pic_fields.bits.field_pic_flag &&
+       (h264->CurrPic.flags & VA_PICTURE_H264_BOTTOM_FIELD) != 0;
+ 
+-   if (context->decoder && (context->templat.max_references != context->desc.h264.num_ref_frames)) {
++   if (context->decoder &&
++       context->templat.max_references < MIN2(context->desc.h264.num_ref_frames, 16)) {
+       context->templat.max_references = MIN2(context->desc.h264.num_ref_frames, 16);
+       pipe_video_codec_reference(&context->decoder, NULL);
+    } else if (!context->decoder && context->desc.h264.num_ref_frames > 0)
+-- 
+GitLab
+
+
+From b44fdd3d95db1350888afc94bdd3ebe4ea891c7b Mon Sep 17 00:00:00 2001
+From: Francesco Stimola
+ <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
+Date: Sat, 28 Nov 2026 15:00:23 +0100
+Subject: [PATCH 11/15] nouveau: tell the vp3 mpeg2 decoder which field comes
+ second
+
+The VP has to know whether a field picture is the second field of its
+frame. This was worked out from top_field_first, which is always 0 in
+field pictures, so every bottom field was taken as the second one: right
+when the top field comes first, wrong for both fields when the bottom
+field does.
+
+Take a field as the second one when it follows the field of the other
+parity in the same target, as the two fields of a frame do. The field
+after a second one starts a new frame, even when the target is reused
+right away.
+
+Cc: mesa-stable
+Suggested-by: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
+Generated-by: LLM
+---
+ .../drivers/nouveau/nouveau_vp3_video.h       |  7 +++++++
+ .../drivers/nouveau/nouveau_vp3_video_vp.c    | 20 ++++++++++++++++---
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/nouveau/nouveau_vp3_video.h b/src/gallium/drivers/nouveau/nouveau_vp3_video.h
+index 2b8de643a1fd..6e6a653e6a18 100644
+--- a/src/gallium/drivers/nouveau/nouveau_vp3_video.h
++++ b/src/gallium/drivers/nouveau/nouveau_vp3_video.h
+@@ -120,6 +120,13 @@ struct nouveau_vp3_decoder {
+     */
+    unsigned vc1_fw_sizes[3];
+ 
++   /* MPEG-2: target and structure of the last picture, FRAME after a
++    * second field, to tell the second field of a frame from the first
++    * one.
++    */
++   struct nouveau_vp3_video_buffer *mpeg12_last_target;
++   unsigned mpeg12_last_structure;
++
+    unsigned bsp_idx, vp_idx, ppp_idx;
+ 
+    /* End of the bsp bo where new data should be appended between one begin/end
+diff --git a/src/gallium/drivers/nouveau/nouveau_vp3_video_vp.c b/src/gallium/drivers/nouveau/nouveau_vp3_video_vp.c
+index fc70b4f47f38..50b37ed8462c 100644
+--- a/src/gallium/drivers/nouveau/nouveau_vp3_video_vp.c
++++ b/src/gallium/drivers/nouveau/nouveau_vp3_video_vp.c
+@@ -34,7 +34,7 @@ struct mpeg12_picparm_vp {
+    uint32_t inter_ring_data_size; // 28
+    uint16_t unk2c; // 2c
+    uint16_t alternate_scan; // 2e
+-   uint16_t unk30; // 30 not seen set yet
++   uint16_t second_field; // 30 second field picture of a frame
+    uint16_t picture_structure; // 32
+    uint16_t pad2[3];
+    uint16_t unk3a; // 3a set on I frame?
+@@ -181,6 +181,7 @@ nouveau_vp3_handle_references(struct nouveau_vp3_decoder *dec, struct nouveau_vp
+ static uint32_t
+ nouveau_vp3_fill_picparm_mpeg12_vp(struct nouveau_vp3_decoder *dec,
+                                    struct pipe_mpeg12_picture_desc *desc,
++                                   struct nouveau_vp3_video_buffer *target,
+                                    struct nouveau_vp3_video_buffer *refs[16],
+                                    unsigned *is_ref,
+                                    char *map)
+@@ -209,7 +210,20 @@ nouveau_vp3_fill_picparm_mpeg12_vp(struct nouveau_vp3_decoder *dec,
+ 
+    pic_vp->alternate_scan = desc->alternate_scan;
+    pic_vp->pad2[0] = pic_vp->pad2[1] = pic_vp->pad2[2] = 0;
+-   pic_vp->unk30 = desc->picture_structure < 3 && (desc->picture_structure == 2 - desc->top_field_first);
++   /* The two fields of a frame are decoded one after the other into the
++    * same target, so the second one follows a field of the other parity;
++    * top_field_first can't tell, it is 0 in field pictures. The field after
++    * a second one starts a new frame, even when the target is reused right
++    * away.
++    */
++   pic_vp->second_field =
++      desc->picture_structure != PIPE_MPEG12_PICTURE_STRUCTURE_FRAME &&
++      dec->mpeg12_last_target == target &&
++      dec->mpeg12_last_structure != PIPE_MPEG12_PICTURE_STRUCTURE_FRAME &&
++      dec->mpeg12_last_structure != desc->picture_structure;
++   dec->mpeg12_last_target = target;
++   dec->mpeg12_last_structure = pic_vp->second_field ?
++      PIPE_MPEG12_PICTURE_STRUCTURE_FRAME : desc->picture_structure;
+    pic_vp->unk3a = (desc->picture_coding_type == 1);
+    for (i = 0; i < 4; ++i)
+       pic_vp->f_code[i] = desc->f_code[i/2][i%2] + 1; // FU
+@@ -404,7 +418,7 @@ void nouveau_vp3_vp_caps(struct nouveau_vp3_decoder *dec, union pipe_desc desc,
+ 
+    switch (codec){
+    case PIPE_VIDEO_FORMAT_MPEG12:
+-      *caps = nouveau_vp3_fill_picparm_mpeg12_vp(dec, desc.mpeg12, refs, is_ref, vp);
++      *caps = nouveau_vp3_fill_picparm_mpeg12_vp(dec, desc.mpeg12, target, refs, is_ref, vp);
+       nouveau_vp3_handle_references(dec, refs, dec->fence_seq, target);
+       switch (desc.mpeg12->picture_structure) {
+       case PIPE_MPEG12_PICTURE_STRUCTURE_FIELD_TOP:
+-- 
+GitLab
+
+
+From 2a364059b4888b059d3a71dd8ed7ad64ad6064bf Mon Sep 17 00:00:00 2001
+From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
+Date: Sun, 29 Nov 2026 16:01:33 +0100
+Subject: [PATCH 12/15] nouveau: dequantise non-intra MPEG-2 blocks on vp2 as
+ the spec says
+
+The VP2 MPEG-2 path dequantised every coefficient with the intra formula,
+QF * quantiser_scale * W / 16. Non-intra blocks also take sign(QF) *
+quantiser_scale (ISO/IEC 13818-2, 7.4.2.3), so P and B pictures were off by
+half a quantiser step and drifted far beyond the IDCT tolerance. The
+bitstream parser now passes the macroblock's quantiser_scale along with its
+blocks, and the result is clamped before it is narrowed to 16 bits, so large
+coefficients no longer wrap.
+
+Generated-by: LLM
+---
+ src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c  |  1 +
+ .../drivers/nouveau/nv50/nv84_video_vp.c        | 17 ++++++++++++-----
+ src/gallium/include/pipe/p_video_state.h        |  3 +++
+ 3 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c b/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c
+index 4bc2f115cfbb..7a9e413cc6cf 100644
+--- a/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c
++++ b/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c
+@@ -948,6 +948,7 @@ decode_slice(struct vl_mpg12_bs *bs, struct pipe_video_buffer *target)
+ 
+       if (mb.macroblock_type & (PIPE_MPEG12_MB_TYPE_INTRA | PIPE_MPEG12_MB_TYPE_PATTERN)) {
+          memset(dct_blocks, 0, sizeof(dct_blocks));
++         mb.quantiser_scale = dct_scale;
+          decode_dct(bs, &mb, dct_scale);
+       } else
+          mb.coded_block_pattern = 0;
+diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c b/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
+index 1e1506e75d8f..729620bab255 100644
+--- a/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
++++ b/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
+@@ -221,8 +221,15 @@ nv84_decoder_vp_h264(struct nv84_decoder *dec,
+    PUSH_KICK (push);
+ }
+ 
+-static inline int16_t inverse_quantize(int16_t val, uint8_t quant, int mpeg1) {
+-   int16_t ret = val * quant / 16;
++/* val is QF * quantiser_scale; non-intra blocks add sign(QF) * quantiser_scale
++ * (ISO/IEC 13818-2 7.4.2.3). */
++static inline int16_t inverse_quantize(int16_t val, uint8_t quant, int mpeg1,
++                                       int intra, int scale) {
++   int ret;
++   if (intra)
++      ret = val * quant / 16;
++   else
++      ret = (2 * val + (val > 0 ? scale : val < 0 ? -scale : 0)) * quant / 32;
+    if (mpeg1 && ret) {
+       if (ret > 0)
+          ret = (ret - 1) | 1;
+@@ -340,7 +347,7 @@ nv84_decoder_vp_mpeg12_mb(struct nv84_decoder *dec,
+             i += (shift - 1) / 2;
+             bmask0 >>= shift - 1;
+             *dec->mpeg12_data++ = dec->zscan[i] * 2;
+-            tmp = inverse_quantize(blocks[i], quant_matrix[i], mpeg1);
++            tmp = inverse_quantize(blocks[i], quant_matrix[i], mpeg1, intra, macrob->quantiser_scale);
+             *dec->mpeg12_data++ = tmp;
+             sum += tmp;
+             count++;
+@@ -352,7 +359,7 @@ nv84_decoder_vp_mpeg12_mb(struct nv84_decoder *dec,
+             i += (shift - 1) / 2;
+             bmask1 >>= shift - 1;
+             *dec->mpeg12_data++ = dec->zscan[i] * 2;
+-            tmp = inverse_quantize(blocks[i], quant_matrix[i], mpeg1);
++            tmp = inverse_quantize(blocks[i], quant_matrix[i], mpeg1, intra, macrob->quantiser_scale);
+             *dec->mpeg12_data++ = tmp;
+             sum += tmp;
+             count++;
+@@ -399,7 +406,7 @@ nv84_decoder_vp_mpeg12_mb(struct nv84_decoder *dec,
+             while (likely(i < 64 && !(tmp = blocks[i]))) i++;
+             if (i >= 64) break;
+             *dec->mpeg12_data++ = dec->zscan[i] * 2;
+-            tmp = inverse_quantize(tmp, quant_matrix[i], mpeg1);
++            tmp = inverse_quantize(tmp, quant_matrix[i], mpeg1, intra, macrob->quantiser_scale);
+             *dec->mpeg12_data++ = tmp;
+             sum += tmp;
+             count++;
+diff --git a/src/gallium/include/pipe/p_video_state.h b/src/gallium/include/pipe/p_video_state.h
+index 2c52c80de5cb..d24aa3ef8b58 100644
+--- a/src/gallium/include/pipe/p_video_state.h
++++ b/src/gallium/include/pipe/p_video_state.h
+@@ -314,6 +314,9 @@ struct pipe_mpeg12_macroblock
+    /* see figure 6.10-12 in the spec */
+    short *blocks;
+ 
++   /* quantiser_scale the blocks are multiplied by, see section 7.4.2.2 */
++   unsigned char quantiser_scale;
++
+    /* Number of skipped macroblocks after this macroblock */
+    unsigned short num_skipped_macroblocks;
+ };
+-- 
+GitLab
+
+
+From 7d34c4e379efb2673ee0266360a0621a95b9a302 Mon Sep 17 00:00:00 2001
+From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
+Date: Sun, 29 Nov 2026 17:03:14 +0100
+Subject: [PATCH 13/15] nouveau: decode MPEG-2 field pictures on vp2
+
+Field pictures came out as garbage on VP2. The bitstream parser read the
+motion vectors of field pictures but never added them to the predictors, so
+every vector was zero or stale. VP2 also needs to be told it is decoding a
+field: the header takes the field's macroblock count, marks the second field
+of a frame in bit 0 of the word at 0x28 and is never marked progressive, and
+the macroblock entries take the field motion type where frame pictures put
+the frame motion type. A field is the second one when it follows the field
+of the other parity in the same target, as the two fields of a frame do.
+
+Generated-by: LLM
+---
+ .../auxiliary/vl/vl_mpeg12_bitstream.c        | 15 ++++++++-----
+ src/gallium/drivers/nouveau/nv50/nv84_video.h |  4 ++++
+ .../drivers/nouveau/nv50/nv84_video_vp.c      | 21 ++++++++++++++++---
+ 3 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c b/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c
+index 7a9e413cc6cf..6b2cbcb4e757 100644
+--- a/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c
++++ b/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c
+@@ -683,15 +683,20 @@ motion_vector_field(struct vl_mpg12_bs *bs, int s, struct pipe_mpeg12_macroblock
+    short dmvector[2], delta[2];
+ 
+    if (mb->macroblock_modes.bits.field_motion_type == PIPE_MPEG12_MO_TYPE_16x8) {
+-      mb->motion_vertical_field_select |= vl_vlc_get_uimsbf(&bs->vlc, 1) << s;
+-      motion_vector(bs, 0, s, dmv, delta, dmvector);
+-
+-      mb->motion_vertical_field_select |= vl_vlc_get_uimsbf(&bs->vlc, 1) << (s + 2);
+-      motion_vector(bs, 1, s, dmv, delta, dmvector);
++      for (int r = 0; r < 2; ++r) {
++         mb->motion_vertical_field_select |= vl_vlc_get_uimsbf(&bs->vlc, 1) << (s + 2 * r);
++         motion_vector(bs, r, s, dmv, delta, dmvector);
++         mb->PMV[r][s][0] = wrap(mb->PMV[r][s][0] + delta[0], bs->desc->f_code[s][0]);
++         mb->PMV[r][s][1] = wrap(mb->PMV[r][s][1] + delta[1], bs->desc->f_code[s][1]);
++      }
+    } else {
+       if (!dmv)
+          mb->motion_vertical_field_select |= vl_vlc_get_uimsbf(&bs->vlc, 1) << s;
+       motion_vector(bs, 0, s, dmv, delta, dmvector);
++      mb->PMV[0][s][0] = wrap(mb->PMV[0][s][0] + delta[0], bs->desc->f_code[s][0]);
++      mb->PMV[0][s][1] = wrap(mb->PMV[0][s][1] + delta[1], bs->desc->f_code[s][1]);
++      mb->PMV[1][s][0] = mb->PMV[0][s][0];
++      mb->PMV[1][s][1] = mb->PMV[0][s][1];
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video.h b/src/gallium/drivers/nouveau/nv50/nv84_video.h
+index 85d5964091e5..6e056ec68c02 100644
+--- a/src/gallium/drivers/nouveau/nv50/nv84_video.h
++++ b/src/gallium/drivers/nouveau/nv50/nv84_video.h
+@@ -98,6 +98,10 @@ struct nv84_decoder {
+    const int *zscan;
+    uint8_t mpeg12_intra_matrix[64];
+    uint8_t mpeg12_non_intra_matrix[64];
++   /* Target and structure of the last MPEG-2 picture, to tell the second
++    * field of a frame from the first one. */
++   struct nv84_video_buffer *mpeg12_last_target;
++   unsigned mpeg12_last_structure;
+ };
+ 
+ static inline uint32_t mb(uint32_t coord)
+diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c b/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
+index 729620bab255..2b48ff77e523 100644
+--- a/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
++++ b/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
+@@ -277,7 +277,9 @@ nv84_decoder_vp_mpeg12_mb(struct nv84_decoder *dec,
+    if (macrob->macroblock_modes.bits.dct_type)
+       info.unk4 |= 0x20;
+    info.unk5 = (macrob->motion_vertical_field_select << 4) |
+-      (macrob->macroblock_modes.value & 0xf);
++      (desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FRAME ?
++       macrob->macroblock_modes.bits.frame_motion_type :
++       macrob->macroblock_modes.bits.field_motion_type);
+    info.coded_block_pattern = macrob->coded_block_pattern;
+    if (motion) {
+       memcpy(info.PMV, macrob->PMV, sizeof(info.PMV));
+@@ -498,6 +500,7 @@ nv84_decoder_vp_mpeg12(struct nv84_decoder *dec,
+       { dec->mpeg12_bo, NOUVEAU_BO_RDWR | NOUVEAU_BO_GART },
+    };
+    int i, num_refs = ARRAY_SIZE(bo_refs);
++   bool second_field;
+    struct mpeg12_header header = {0};
+    struct nv50_miptree *y = nv50_miptree(dest->resources[0]);
+    struct nv50_miptree *uv = nv50_miptree(dest->resources[1]);
+@@ -515,15 +518,27 @@ nv84_decoder_vp_mpeg12(struct nv84_decoder *dec,
+    header.luma_bottom_size = y->layer_stride;
+    header.chroma_top_size = uv->layer_stride;
+    header.mbs = mb(dec->base.width) * mb(dec->base.height);
++   if (desc->picture_structure != PIPE_MPEG12_PICTURE_STRUCTURE_FRAME)
++      header.mbs /= 2;
+    header.mb_info_size = dec->mpeg12_mb_info - dec->mpeg12_bo->map - 0x100;
+    header.mb_width_minus1 = mb(dec->base.width) - 1;
+    header.mb_height_minus1 = mb(dec->base.height) - 1;
+    header.width = align(dec->base.width, 16);
+    header.height = align(dec->base.height, 16);
+-   header.progressive = desc->frame_pred_frame_dct;
++   header.progressive = desc->frame_pred_frame_dct &&
++      desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FRAME;
+    header.frames = 1 + (desc->ref[0] != NULL) + (desc->ref[1] != NULL);
+    header.picture_structure = desc->picture_structure;
+-   header.unk28 = 0x50100;
++   /* The two fields of a frame are decoded one after the other into the same
++    * target, so the second one follows the first field of the other parity. */
++   second_field = desc->picture_structure != PIPE_MPEG12_PICTURE_STRUCTURE_FRAME &&
++      dec->mpeg12_last_target == dest &&
++      dec->mpeg12_last_structure != PIPE_MPEG12_PICTURE_STRUCTURE_FRAME &&
++      dec->mpeg12_last_structure != desc->picture_structure;
++   dec->mpeg12_last_target = dest;
++   dec->mpeg12_last_structure = second_field ? PIPE_MPEG12_PICTURE_STRUCTURE_FRAME :
++      desc->picture_structure;
++   header.unk28 = 0x50100 | second_field;
+ 
+    memcpy(dec->mpeg12_bo->map, &header, sizeof(header));
+ 
+-- 
+GitLab
+
+
+From 819d3aecffd5f931726b4eb8560a55b248f08e5f Mon Sep 17 00:00:00 2001
+From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
+Date: Sun, 29 Nov 2026 17:02:49 +0100
+Subject: [PATCH 14/15] nouveau: decode MPEG-2 dual prime prediction on vp2
+
+Dual prime macroblocks came out as garbage on VP2. The bitstream parser
+treated a dual prime vector in a frame picture as a frame vector, though it
+is a field vector kept in frame units, and dropped the differential vector.
+It now passes the differential vector on, and the driver derives the
+vectors for the fields of the other parity (ISO/IEC 13818-2 7.6.3.6) and
+hands them to VP2 in PMV[.][1], where NVIDIA's driver puts them.
+
+Generated-by: LLM
+---
+ .../auxiliary/vl/vl_mpeg12_bitstream.c        | 12 +++++++
+ .../drivers/nouveau/nv50/nv84_video_vp.c      | 35 +++++++++++++++++++
+ src/gallium/include/pipe/p_video_state.h      |  3 ++
+ 3 files changed, 50 insertions(+)
+
+diff --git a/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c b/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c
+index 6b2cbcb4e757..350df1d68e6d 100644
+--- a/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c
++++ b/src/gallium/auxiliary/vl/vl_mpeg12_bitstream.c
+@@ -669,6 +669,14 @@ motion_vector_frame(struct vl_mpg12_bs *bs, int s, struct pipe_mpeg12_macroblock
+       mb->PMV[1][s][0] = wrap(mb->PMV[1][s][0] + delta[0], bs->desc->f_code[s][0]);
+       mb->PMV[1][s][1] = wrap(DIV2DOWN(mb->PMV[1][s][1]) + delta[1], bs->desc->f_code[s][1]) * 2;
+ 
++   } else if (dmv) {
++      /* a dual prime vector is a field vector, kept in frame units */
++      motion_vector(bs, 0, s, dmv, delta, dmvector);
++      mb->PMV[0][s][0] = wrap(mb->PMV[0][s][0] + delta[0], bs->desc->f_code[s][0]);
++      mb->PMV[0][s][1] = wrap(DIV2DOWN(mb->PMV[0][s][1]) + delta[1], bs->desc->f_code[s][1]) * 2;
++      mb->dmvector[0] = dmvector[0];
++      mb->dmvector[1] = dmvector[1];
++
+    } else {
+       motion_vector(bs, 0, s, dmv, delta, dmvector);
+       mb->PMV[0][s][0] = wrap(mb->PMV[0][s][0] + delta[0], bs->desc->f_code[s][0]);
+@@ -697,6 +705,10 @@ motion_vector_field(struct vl_mpg12_bs *bs, int s, struct pipe_mpeg12_macroblock
+       mb->PMV[0][s][1] = wrap(mb->PMV[0][s][1] + delta[1], bs->desc->f_code[s][1]);
+       mb->PMV[1][s][0] = mb->PMV[0][s][0];
+       mb->PMV[1][s][1] = mb->PMV[0][s][1];
++      if (dmv) {
++         mb->dmvector[0] = dmvector[0];
++         mb->dmvector[1] = dmvector[1];
++      }
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c b/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
+index 2b48ff77e523..d449b700bd8d 100644
+--- a/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
++++ b/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
+@@ -243,6 +243,39 @@ static inline int16_t inverse_quantize(int16_t val, uint8_t quant, int mpeg1,
+    return ret;
+ }
+ 
++/* The dual prime vector for the field of the other parity (ISO/IEC 13818-2
++ * 7.6.3.6), in field units. */
++static inline int16_t
++dual_prime(int v, int m, int dmv)
++{
++   return ((v * m + (v > 0)) >> 1) + dmv;
++}
++
++/* VP2 takes the dual prime vectors for the other parity in PMV[.][1]: in a
++ * frame picture the top field's in [0][1] and the bottom field's in [1][1],
++ * vertically in frame units like the vector itself; in a field picture the
++ * one in [0][1]. */
++static void
++nv84_dual_prime(const struct pipe_mpeg12_picture_desc *desc,
++                const struct pipe_mpeg12_macroblock *mb, uint16_t pmv[8])
++{
++   int x = mb->PMV[0][0][0], y = mb->PMV[0][0][1];
++
++   if (desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FRAME) {
++      int mt = desc->top_field_first ? 1 : 3, mb_ = 4 - mt;
++      y >>= 1;
++      pmv[2] = dual_prime(x, mt, mb->dmvector[0]);
++      pmv[3] = (dual_prime(y, mt, mb->dmvector[1]) - 1) * 2;
++      pmv[6] = dual_prime(x, mb_, mb->dmvector[0]);
++      pmv[7] = (dual_prime(y, mb_, mb->dmvector[1]) + 1) * 2;
++   } else {
++      int e = desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FIELD_TOP ? -1 : 1;
++      pmv[2] = dual_prime(x, 1, mb->dmvector[0]);
++      pmv[3] = dual_prime(y, 1, mb->dmvector[1]) + e;
++      pmv[6] = pmv[7] = 0;
++   }
++}
++
+ struct mpeg12_mb_info {
+    uint32_t index;
+    uint8_t unk4;
+@@ -283,6 +316,8 @@ nv84_decoder_vp_mpeg12_mb(struct nv84_decoder *dec,
+    info.coded_block_pattern = macrob->coded_block_pattern;
+    if (motion) {
+       memcpy(info.PMV, macrob->PMV, sizeof(info.PMV));
++      if ((info.unk5 & 3) == PIPE_MPEG12_MO_TYPE_DUAL_PRIME)
++         nv84_dual_prime(desc, macrob, info.PMV);
+    }
+    blocks = macrob->blocks;
+    for (mask = 0x20, block_index = 0; mask > 0; mask >>= 1, block_index++) {
+diff --git a/src/gallium/include/pipe/p_video_state.h b/src/gallium/include/pipe/p_video_state.h
+index d24aa3ef8b58..41cbdbe832af 100644
+--- a/src/gallium/include/pipe/p_video_state.h
++++ b/src/gallium/include/pipe/p_video_state.h
+@@ -308,6 +308,9 @@ struct pipe_mpeg12_macroblock
+    /* see Table 7-7 in the spec */
+    short PMV[2][2][2];
+ 
++   /* dual prime: the differential motion vector, see section 7.6.3.6 */
++   short dmvector[2];
++
+    /* see figure 6.10-12 in the spec */
+    unsigned short coded_block_pattern;
+ 
+-- 
+GitLab
+
+
+From adc08ddaaf9c04214f71007d462c182c8bceeb1a Mon Sep 17 00:00:00 2001
+From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
+Date: Sun, 29 Nov 2026 17:02:56 +0100
+Subject: [PATCH 15/15] nouveau: predict skipped and vectorless MPEG-2
+ macroblocks right on vp2
+
+A skipped macroblock got the macroblock entry of the one before it. In a P
+picture it predicts from the same place in the reference instead, and in a
+B picture it keeps the vectors of the one before but with frame prediction
+in a frame picture and from the field of the same parity in a field
+picture (ISO/IEC 13818-2 7.6.6). A P macroblock without motion vectors
+now tells VP2 that it predicts from the same place in the reference, which
+it otherwise takes from the wrong field in a field picture.
+
+Generated-by: LLM
+---
+ .../drivers/nouveau/nv50/nv84_video_vp.c      | 33 +++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c b/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
+index d449b700bd8d..ff062c5a7dfe 100644
+--- a/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
++++ b/src/gallium/drivers/nouveau/nv50/nv84_video_vp.c
+@@ -314,6 +314,17 @@ nv84_decoder_vp_mpeg12_mb(struct nv84_decoder *dec,
+        macrob->macroblock_modes.bits.frame_motion_type :
+        macrob->macroblock_modes.bits.field_motion_type);
+    info.coded_block_pattern = macrob->coded_block_pattern;
++   /* a P macroblock without motion vectors predicts from the same place in
++    * the reference field of the same parity or frame (ISO/IEC 13818-2 7.6.3.5) */
++   if (!intra && !motion &&
++       desc->picture_coding_type == PIPE_MPEG12_PICTURE_CODING_TYPE_P) {
++      info.unk4 |= PIPE_MPEG12_MB_TYPE_MOTION_FORWARD;
++      if (desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FRAME)
++         info.unk5 = PIPE_MPEG12_MO_TYPE_FRAME;
++      else
++         info.unk5 = PIPE_MPEG12_MO_TYPE_FIELD |
++            (desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FIELD_BOTTOM ? 0x10 : 0);
++   }
+    if (motion) {
+       memcpy(info.PMV, macrob->PMV, sizeof(info.PMV));
+       if ((info.unk5 & 3) == PIPE_MPEG12_MO_TYPE_DUAL_PRIME)
+@@ -496,6 +507,28 @@ nv84_decoder_vp_mpeg12_mb(struct nv84_decoder *dec,
+       info.coded_block_pattern = 0;
+       info.skipped = macrob->num_skipped_macroblocks - 1;
+       memset(info.block_counts, 0, sizeof(info.block_counts));
++      /* skipped macroblocks in a P picture predict from the same place in
++       * the reference field or frame (ISO/IEC 13818-2 7.6.6) */
++      if (desc->picture_coding_type == PIPE_MPEG12_PICTURE_CODING_TYPE_P) {
++         info.unk4 = PIPE_MPEG12_MB_TYPE_MOTION_FORWARD;
++         if (desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FRAME)
++            info.unk5 = PIPE_MPEG12_MO_TYPE_FRAME;
++         else
++            info.unk5 = PIPE_MPEG12_MO_TYPE_FIELD |
++               (desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FIELD_BOTTOM ? 0x10 : 0);
++         memset(info.PMV, 0, sizeof(info.PMV));
++      } else {
++         /* in a B picture they keep the direction and vectors of the
++          * macroblock before, with frame prediction in a frame picture and
++          * prediction from the field of the same parity in a field picture */
++         info.unk4 &= PIPE_MPEG12_MB_TYPE_MOTION_FORWARD |
++                      PIPE_MPEG12_MB_TYPE_MOTION_BACKWARD;
++         if (desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FRAME)
++            info.unk5 = PIPE_MPEG12_MO_TYPE_FRAME;
++         else
++            info.unk5 = PIPE_MPEG12_MO_TYPE_FIELD |
++               (desc->picture_structure == PIPE_MPEG12_PICTURE_STRUCTURE_FIELD_BOTTOM ? 0x30 : 0);
++      }
+       memcpy(dec->mpeg12_mb_info, &info, sizeof(info));
+       dec->mpeg12_mb_info += sizeof(info);
+    }
 -- 
 GitLab
 
