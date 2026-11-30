@@ -23,7 +23,7 @@ jobs:
 
     - name: Update mesa.spec
       run: |
-        COMMIT=$(cat latest_commit.txt)
+        COMMIT=$(cat latest_commit.txt) 
         SHORTCOMMIT=${COMMIT:0:7}
         
         # Get current commit from spec file
