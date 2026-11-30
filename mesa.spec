@@ -43,8 +43,8 @@
 %global with_mesa_tools 0
 %global with_xlib_lease 1
 
-%global commit 66e82ef1f618d147225a04c773991c404a67f82a
-%global shortcommit 66e82ef
+%global commit c4ab4610147ea70bd04a1dd192c67482d59e09c1
+%global shortcommit c4ab461
 
 Name:           mesa
 Summary:        Mesa graphics libraries (Custom build: i915, nvk, rusticl, nouveau, va)
