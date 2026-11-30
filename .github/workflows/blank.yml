@@ -1,66 +1,69 @@
 name: Update Mesa.spec
 
 on:
-#  schedule:
- #   - cron: "0 */77 * * *" # Запуск каждые 5 часа
-   
+  #  schedule:
+  #   - cron: "0 */77 * * *" # Запуск каждые 5 часа
+
   workflow_dispatch: # Ручной запуск
 
 jobs:
-  update-spe
+  update-spec:
     runs-on: ubuntu-24.04
 
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v3
+      - name: Checkout repository
+        uses: actions/checkout@v3
 
-    - name: Get latest commit from GitLab
-      run: |
-        curl -s "https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/commits" \
-        | jq -r '.[0].id' > latest_commit.txt
-      env:
-        GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }} 
+      - name: Get latest commit from GitLab
+        run: |
+          curl -s "https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/commits" \
+          | jq -r '.[0].id' > latest_commit.txt
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
 
-    - name: Update mesa.spec
-      run: |
-        COMMIT=$(cat latest_commit.txt) 
-        SHORTCOMMIT=${COMMIT:0:7}
-        
-        # Get current commit from spec file
-        CURRENT_COMMIT=$(grep "^%global commit" mesa.spec | awk '{print $3}')
-        
-        # Only update if commit has changed
-        if [ "$COMMIT" != "$CURRENT_COMMIT" ]; then
-          # Update commit hashes
-          sed -i "s/^%global commit .*/%global commit ${COMMIT}/" mesa.spec
-          sed -i "s/^%global shortcommit .*/%global shortcommit ${SHORTCOMMIT}/" mesa.spec
-          
-          # Find and increment the release number
-          RELEASE_LINE=$(grep -E "^Release:" mesa.spec)
-          CURRENT_NUMBER=$(echo "$RELEASE_LINE" | grep -o '0\.[0-9]\+\.git' | cut -d'.' -f2)
-          NEW_NUMBER=$((CURRENT_NUMBER + 1))
-          
-          # Update the release number
-          sed -i "s/Release: 0\.[0-9]\+\.git/Release: 0.${NEW_NUMBER}.git/" mesa.spec
-        fi
-
-    - name: Commit and push changes
-      run: |
-        git config --global user.name "GitHub Actions"
-        git config --global user.email "actions@github.com"
-        git add mesa.spec
-        if git diff-index --quiet HEAD; then
-          echo "No changes to commit."
-        else
+      - name: Update mesa.spec
+        run: |
           COMMIT=$(cat latest_commit.txt)
           SHORTCOMMIT=${COMMIT:0:7}
-          RELEASE_NUMBER=$(grep "^Release:" mesa.spec | grep -o '0\.[0-9]\+\.git' | cut -d'.' -f1)
-          git commit -m "Update mesa.spec to commit ${COMMIT} (${SHORTCOMMIT}) and bump release to ${RELEASE_NUMBER}"
-          git push origin HEAD:${{ github.ref_name }}
-        fi
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Clean up temporary files
-      run: rm -f latest_commit.txt
+          # Get current commit from spec file
+          CURRENT_COMMIT=$(grep "^%global commit" mesa.spec | awk '{print $3}')
 
+          # Only update if commit has changed
+          if [ "$COMMIT" != "$CURRENT_COMMIT" ]; then
+            # Update commit hashes
+            sed -i "s/^%global commit .*/%global commit ${COMMIT}/" mesa.spec
+            sed -i "s/^%global shortcommit .*/%global shortcommit ${SHORTCOMMIT}/" mesa.spec
+
+            # Extract current release number safely regardless of spacing
+            CURRENT_NUMBER=$(grep -E "^Release:[[:space:]]+" mesa.spec | grep -oE "0\.[0-9]+\.git" | cut -d'.' -f2)
+            if [ -z "$CURRENT_NUMBER" ]; then
+              echo "ERROR: Could not parse current Release number from mesa.spec" >&2
+              exit 1
+            fi
+
+            NEW_NUMBER=$((CURRENT_NUMBER + 1))
+
+            # Update release number while preserving spacing and %{shortcommit}%{?dist}
+            sed -i -E "s/^(Release:[[:space:]]+0\.)[0-9]+(\.git)/\1${NEW_NUMBER}\2/" mesa.spec
+          fi
+
+      - name: Commit and push changes
+        run: |
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "actions@github.com"
+          git add mesa.spec
+          if git diff-index --quiet HEAD; then
+            echo "No changes to commit."
+          else
+            COMMIT=$(cat latest_commit.txt)
+            SHORTCOMMIT=${COMMIT:0:7}
+            RELEASE_NUMBER=$(grep -E "^Release:[[:space:]]+" mesa.spec | grep -oE "0\.[0-9]+" | head -n1)
+            git commit -m "Update mesa.spec to commit ${COMMIT} (${SHORTCOMMIT}) and bump release to ${RELEASE_NUMBER}"
+            git push origin HEAD:${{ github.ref_name }}
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean up temporary files
+        run: rm -f latest_commit.txt
