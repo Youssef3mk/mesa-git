@@ -7,7 +7,7 @@ on:
   workflow_dispatch: # Ручной запуск
 
 jobs:
-  update-spec:
+  update-spe
     runs-on: ubuntu-24.04
 
     steps:
@@ -19,7 +19,7 @@ jobs:
         curl -s "https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/commits" \
         | jq -r '.[0].id' > latest_commit.txt
       env:
-        GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }} 
 
     - name: Update mesa.spec
       run: |
@@ -63,3 +63,4 @@ jobs:
 
     - name: Clean up temporary files
       run: rm -f latest_commit.txt
+
