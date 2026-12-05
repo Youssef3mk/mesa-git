@@ -57,8 +57,7 @@ URL:            http://www.mesa3d.org
 Source0:        https://gitlab.freedesktop.org/mesa/mesa/-/archive/%{commit}.tar.gz#/mesa-%{commit}.tar.gz
 Patch0:         video.patch
 Patch1:         va.patch
-Patch2:         fix.patch
-Patch3:         vk.patch
+Patch2:         vk.patch
 
 
 
