@@ -9,13 +9,18 @@ diff --git a/meson.options b/meson.options
 index be9c998dc2d..b015b056194 100644
 --- a/meson.options
 +++ b/meson.options
-@@ -0,0 +1,6 @@
+@@ -81,4 +81,11 @@
+ 
 +option(
 +  'nouveau-nvenc',
 +  type : 'boolean',
 +  value : false,
 +  description : 'Build the GK104 NVENC H.264 encoder (local use only).'
 +)
++
+ option(
+   'gallium-drivers',
+   type : 'array',
 diff --git a/src/gallium/drivers/nouveau/meson.build b/src/gallium/drivers/nouveau/meson.build
 index 31daac54197..7e490f35903 100644
 --- a/src/gallium/drivers/nouveau/meson.build
@@ -56,7 +61,7 @@ new file mode 100644
 index 00000000000..7933470b8f2
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc.c
-@@ -0,0 +1,565 @@
+@@ -0,0 +1,575 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
@@ -300,20 +305,23 @@ index 00000000000..7933470b8f2
 +
 +   const unsigned rate_num = desc->rate_ctrl[0].frame_rate_num;
 +   const unsigned rate_den = desc->rate_ctrl[0].frame_rate_den;
-+   if (!codec->error &&
-+       (!codec->backend || width != codec->backend_width ||
-+        height != codec->backend_height ||
-+        rate_num != codec->backend_rate_num ||
-+        rate_den != codec->backend_rate_den ||
-+        backend_profile(base->profile) != codec->backend_profile)) {
-+      nvenc_backend_destroy(codec->backend);
-+      codec->backend = NULL;
-+      codec->has_reference = false;
-+      if (nvenc_backend_create(nouveau_screen(base->context->screen)->drm->fd,
-+                               width, height, codec->qp, rate_num, rate_den,
-+                               backend_profile(base->profile),
-+                               &codec->backend)) {
-+         codec->error = -EINVAL;
++   const bool backend_config_changed =
++      codec->backend &&
++      (width != codec->backend_width || height != codec->backend_height ||
++       rate_num != codec->backend_rate_num ||
++       rate_den != codec->backend_rate_den ||
++       backend_profile(base->profile) != codec->backend_profile);
++   if (!codec->error && backend_config_changed) {
++      codec->error = -ENOTSUP;
++      mesa_loge("encoder reconfiguration is not supported");
++   } else if (!codec->error && !codec->backend) {
++      const int ret = nvenc_backend_create(
++         nouveau_screen(base->context->screen)->drm->fd, width, height,
++         codec->qp, rate_num, rate_den, backend_profile(base->profile),
++         &codec->backend);
++      if (ret) {
++         codec->error = ret;
++         mesa_loge("NVENC backend initialization failed: %d", ret);
 +      } else {
 +         codec->backend_width = width;
 +         codec->backend_height = height;
@@ -517,8 +525,15 @@ index 00000000000..7933470b8f2
 +{
 +   struct nvenc_codec *codec = (struct nvenc_codec *)base;
 +
-+   if (codec->error)
++   if (codec->error) {
++      const struct pipe_h264_enc_picture_desc *desc =
++         (const struct pipe_h264_enc_picture_desc *)picture;
++      mesa_loge("NVENC frame setup failed: %d profile=%d format=%d dpb=%d/%d rc=%d",
++                codec->error, base->profile, target->buffer_format,
++                desc->dpb_curr_pic, desc->dpb_size,
++                desc->rate_ctrl[0].rate_ctrl_method);
 +      return codec->error;
++   }
 +   base->context->flush(base->context, NULL, 0);
 +   return 0;
 +}
@@ -646,7 +661,7 @@ new file mode 100644
 index 00000000000..c43fc827e91
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
-@@ -0,0 +1,861 @@
+@@ -0,0 +1,867 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
@@ -1483,10 +1498,16 @@ index 00000000000..c43fc827e91
 +   memcpy(&stat, slot->buffers[SLOT_STATUS].map, sizeof(stat));
 +   const unsigned expected_pic_type =
 +      slot->picture_type == NVENC_PICTURE_IDR ? 3 : 0;
-+   if (stat.picture_index != ticket->seq || stat.error_status != 2 ||
++   if (stat.picture_index != ticket->seq || stat.error_status ||
 +       stat.ucode_error_status || stat.pic_type != expected_pic_type ||
 +       stat.num_slices != 1 || !stat.total_bit_count ||
 +       stat.total_bit_count > (4u << 20) * 8) {
++      mesa_loge("NVENC status rejected: index=%u/%u error=%u ucode=0x%x "
++                "type=%u/%u slices=%u bits=%u",
++                stat.picture_index, ticket->seq, stat.error_status,
++                stat.ucode_error_status, (unsigned)stat.pic_type,
++                expected_pic_type, (unsigned)stat.num_slices,
++                stat.total_bit_count);
 +      ret = -EIO;
 +      channel_reset(s);
 +      goto done;
