@@ -661,7 +661,7 @@ new file mode 100644
 index 00000000000..c43fc827e91
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,903 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
@@ -817,19 +817,31 @@ index 00000000000..c43fc827e91
 +   };
 +   int ret =
 +      drmCommandWriteRead(fd, DRM_NOUVEAU_GEM_NEW, &request, sizeof(request));
-+   if (ret)
++   if (ret) {
++      mesa_loge("NVENC GEM_NEW failed: bytes=%zu domain=0x%x: %d",
++                bytes, domain, ret);
 +      return ret;
++   }
 +   buffer->info = request.info;
 +   if (!buffer->info.handle ||
 +       (buffer->info.domain &
 +        (NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_VRAM)) != domain ||
-+       buffer->info.size < bytes)
++       buffer->info.size < bytes) {
++      mesa_loge("NVENC GEM_NEW returned invalid BO: handle=%u domain=0x%x "
++                "expected=0x%x size=%llu required=%zu",
++                buffer->info.handle, buffer->info.domain, domain,
++                (unsigned long long)buffer->info.size, bytes);
 +      return -EINVAL;
++   }
 +   buffer->map = mmap(NULL, buffer->info.size, PROT_READ | PROT_WRITE,
 +                      MAP_SHARED, fd, buffer->info.map_handle);
 +   if (buffer->map == MAP_FAILED) {
++      int err = errno;
 +      buffer->map = NULL;
-+      return -errno;
++      mesa_loge("NVENC BO mmap failed: handle=%u size=%llu: %d",
++                buffer->info.handle, (unsigned long long)buffer->info.size,
++                err);
++      return -err;
 +   }
 +   memset(buffer->map, 0, buffer->info.size);
 +   return 0;
@@ -866,8 +878,10 @@ index 00000000000..c43fc827e91
 +{
 +   int ret =
 +      nvenc_make_config(s->coded_width, s->coded_height, qp, &slot->config);
-+   if (ret)
++   if (ret) {
++      mesa_loge("NVENC config generation failed: %d", ret);
 +      return ret;
++   }
 +   nvenc_h264_surface_cfg_s *input = &slot->config.picture.input_cfg;
 +   input->sfc_pitch = s->pitch;
 +   input->sfc_pitch_chroma = s->pitch;
@@ -921,8 +935,10 @@ index 00000000000..c43fc827e91
 +   s->channel.tt_ctxdma_handle = NOUVEAU_FIFO_ENGINE_NVENC;
 +   int ret = drmCommandWriteRead(s->fd, DRM_NOUVEAU_CHANNEL_ALLOC,
 +                                 &s->channel, sizeof(s->channel));
-+   if (ret)
++   if (ret) {
++      mesa_loge("NVENC channel allocation failed: %d", ret);
 +      return ret;
++   }
 +   s->allocated = true;
 +   const uint32_t handle = 0xbeefb7 + s->generation;
 +   struct {
@@ -941,6 +957,8 @@ index 00000000000..c43fc827e91
 +   ret = drmCommandWrite(s->fd, DRM_NOUVEAU_NVIF, &object, sizeof(object));
 +   if (!ret)
 +      s->object_handle = handle;
++   else
++      mesa_loge("NVENC class 0x90b7 object creation failed: %d", ret);
 +   return ret;
 +}
 +
@@ -1003,8 +1021,13 @@ index 00000000000..c43fc827e91
 +                     struct nvenc_backend **output)
 +{
 +   if (fd < 0 || !output || *output || width < 160 || width > 1920 ||
-+       height < 96 || height > 1088 || (width & 1) || (height & 1) || qp > 51)
++       height < 96 || height > 1088 || (width & 1) || (height & 1) || qp > 51) {
++      mesa_loge("NVENC invalid init args: fd=%d output=%p current=%p "
++                "size=%ux%u qp=%u profile=%d",
++                fd, (void *)output, output ? (void *)*output : NULL,
++                width, height, qp, profile);
 +      return -EINVAL;
++   }
 +   struct nvenc_backend *s = calloc(1, sizeof(*s));
 +   if (!s)
 +      return -ENOMEM;
@@ -1020,15 +1043,21 @@ index 00000000000..c43fc827e91
 +      nouveau_nvenc_h264_level(width, height, frame_rate_num, frame_rate_den);
 +   s->fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
 +   int ret = s->fd < 0 ? -errno : 0;
-+   if (ret)
++   if (ret) {
++      mesa_loge("NVENC DRM fd duplication failed: %d", ret);
 +      goto fail;
++   }
 +   ret = channel_open(s);
-+   if (ret)
++   if (ret) {
++      mesa_loge("NVENC channel/class initialization failed: %d", ret);
 +      goto fail;
++   }
 +   for (unsigned i = 0; i < SHARED_BUFFERS; i++) {
 +      ret = allocate(s->fd, &s->shared[i], 4 << 20, shared_domain(i));
-+      if (ret)
++      if (ret) {
++         mesa_loge("NVENC shared buffer allocation %u failed: %d", i, ret);
 +         goto fail;
++      }
 +   }
 +   for (unsigned i = 0; i < NVENC_SLOTS; i++) {
 +      for (unsigned j = 0; j < SLOT_BUFFERS; j++) {
@@ -1036,16 +1065,23 @@ index 00000000000..c43fc827e91
 +         if (j == SLOT_STATUS)
 +            size = (sizeof(nvenc_stat_data_s) + 4095) & ~(size_t)4095;
 +         ret = allocate(s->fd, &s->slots[i].buffers[j], size, slot_domain(j));
-+         if (ret)
++         if (ret) {
++            mesa_loge("NVENC slot buffer allocation slot=%u buffer=%u "
++                      "failed: %d", i, j, ret);
 +            goto fail;
++         }
 +      }
 +      ret = make_config(s, &s->slots[i], qp);
-+      if (ret)
++      if (ret) {
++         mesa_loge("NVENC picture config creation failed for slot %u: %d",
++                   i, ret);
 +         goto fail;
++      }
 +   }
 +   *output = s;
 +   return 0;
 +fail:
++   mesa_loge("NVENC backend setup aborted: %d", ret);
 +   nvenc_backend_destroy(s);
 +   return ret;
 +}
