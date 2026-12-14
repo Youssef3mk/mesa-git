@@ -1,0 +1,2267 @@
+From: Copilot <223556219+Copilot@users.noreply.github.com>
+Subject: [PATCH] nouveau: add GK104 H.264 NVENC Gallium and VA-API support
+
+Adds a GK104-only H.264 encoder path. Keep this adaptation local; the
+reference-derived source carries its private-use notice.
+
+---
+diff --git a/meson.options b/meson.options
+index be9c998dc2d..b015b056194 100644
+--- a/meson.options
++++ b/meson.options
+@@ -0,0 +1,6 @@
++option(
++  'nouveau-nvenc',
++  type : 'boolean',
++  value : false,
++  description : 'Build the GK104 NVENC H.264 encoder (local use only).'
++)
+diff --git a/src/gallium/drivers/nouveau/meson.build b/src/gallium/drivers/nouveau/meson.build
+index 31daac54197..7e490f35903 100644
+--- a/src/gallium/drivers/nouveau/meson.build
++++ b/src/gallium/drivers/nouveau/meson.build
+@@ -162,13 +162,29 @@ files_libnouveau = files(
+   'nvc0/nve4_p2mf.xml.h',
+ )
+ 
++nouveau_nvenc_args = []
++files_libnouveau += files('nouveau_nvenc.c', 'nouveau_nvenc.h')
++if get_option('nouveau-nvenc')
++  files_libnouveau += files(
++    'nouveau_nvenc_backend.c', 'nouveau_nvenc_backend.h',
++    'nouveau_nvenc_config.c',
++    'nouveau_nvenc_h264.c', 'nouveau_nvenc_h264.h',
++    'nouveau_nvenc_rc.c', 'nouveau_nvenc_rc.h',
++    'nouveau_nvenc_tables.c', 'nouveau_nvenc_tables.h',
++  )
++  nouveau_nvenc_args += '-DHAVE_NOUVEAU_NVENC'
++endif
++
+ libnouveau = static_library(
+   'nouveau',
+   [files_libnouveau, sha1_h],
+   include_directories : [
+-    inc_src, inc_include, inc_gallium, inc_gallium_aux,
++    inc_src, inc_include, inc_gallium, inc_gallium_aux,
++    include_directories('../../../nouveau/drm'),
++    include_directories('../../../nouveau/headers/nvidia/video'),
+   ],
+   gnu_symbol_visibility : 'hidden',
++  c_args : nouveau_nvenc_args,
+   link_with : [libnouveauwinsys],
+   dependencies : [
+     dep_libdrm,
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc.c b/src/gallium/drivers/nouveau/nouveau_nvenc.c
+new file mode 100644
+index 00000000000..7933470b8f2
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc.c
+@@ -0,0 +1,565 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
++ */
++#define MESA_LOG_TAG "nouveau-nvenc"
++
++#include <errno.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <unistd.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "nouveau.h"
++#include "nouveau_nvenc.h"
++#include "nouveau_nvenc_rc.h"
++#include "nv50/nv50_resource.h"
++#include "nouveau_screen.h"
++#include "pipe/p_context.h"
++#include "util/list.h"
++#include "util/log.h"
++#include "util/simple_mtx.h"
++#include "util/u_debug.h"
++#include "util/u_inlines.h"
++#include "util/u_video.h"
++#include "vl/vl_video_buffer.h"
++
++#ifdef HAVE_NOUVEAU_NVENC
++
++#include "nouveau_nvenc_backend.h"
++
++struct nvenc_codec {
++   struct pipe_video_codec base;
++   struct nvenc_backend *backend;
++   unsigned backend_width, backend_height;
++   unsigned backend_rate_num, backend_rate_den;
++   enum nvenc_profile backend_profile;
++   unsigned qp;
++   struct nvenc_rc rc;
++   enum pipe_h2645_enc_rate_control_method rc_method;
++   unsigned rc_target, rc_peak, rc_min_qp, rc_max_qp;
++   enum nvenc_picture_type picture_type;
++   unsigned frame_idx, last_frame_idx;
++   bool has_reference, zero_copy_disabled;
++   int error;
++   simple_mtx_t lock;
++   struct list_head pending;
++};
++
++struct nvenc_feedback {
++   struct list_head head;
++   struct nvenc_ticket ticket;
++   struct pipe_resource *destination;
++   unsigned qp;
++   int error;
++};
++
++static bool
++profile_supported(enum pipe_video_profile profile)
++{
++   return profile == PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE ||
++          profile == PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE ||
++          profile == PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN ||
++          profile == PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH;
++}
++
++static enum nvenc_profile
++backend_profile(enum pipe_video_profile profile)
++{
++   switch (profile) {
++   case PIPE_VIDEO_PROFILE_MPEG4_AVC_HIGH:
++      return NVENC_PROFILE_HIGH;
++   case PIPE_VIDEO_PROFILE_MPEG4_AVC_MAIN:
++      return NVENC_PROFILE_MAIN;
++   default:
++      return NVENC_PROFILE_BASELINE;
++   }
++}
++
++int
++nouveau_nvenc_param(struct nouveau_screen *screen,
++                    enum pipe_video_profile profile,
++                    enum pipe_video_cap param)
++{
++   if (screen->device->chipset != 0xe4 ||
++       !debug_get_bool_option("NOUVEAU_NVENC", true) ||
++       !profile_supported(profile))
++      return 0;
++
++   switch (param) {
++   case PIPE_VIDEO_CAP_SUPPORTED:
++   case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
++   case PIPE_VIDEO_CAP_ENC_MAX_SLICES_PER_FRAME:
++   case PIPE_VIDEO_CAP_MAX_TEMPORAL_LAYERS:
++   case PIPE_VIDEO_CAP_ENC_QUALITY_LEVEL:
++   case PIPE_VIDEO_CAP_ENC_DRIVER_GENERATED_HEADERS:
++   case PIPE_VIDEO_CAP_ENC_MAX_DPB_CAPACITY:
++      return 1;
++   case PIPE_VIDEO_CAP_ENC_RATE_CONTROL_MODES:
++      return (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE) |
++             (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT) |
++             (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE);
++   case PIPE_VIDEO_CAP_ENC_MAX_REFERENCES_PER_FRAME:
++      return 1;
++   case PIPE_VIDEO_CAP_ENC_H264_SUPPORTS_CABAC_ENCODE:
++      return profile != PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE &&
++             profile != PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE;
++   case PIPE_VIDEO_CAP_MAX_WIDTH:
++      return 1920;
++   case PIPE_VIDEO_CAP_MAX_HEIGHT:
++      return 1088;
++   case PIPE_VIDEO_CAP_MIN_WIDTH:
++      return 160;
++   case PIPE_VIDEO_CAP_MIN_HEIGHT:
++      return 96;
++   case PIPE_VIDEO_CAP_MAX_MACROBLOCKS:
++      return 8160;
++   case PIPE_VIDEO_CAP_ENC_SUPPORTS_FEEDBACK_METADATA:
++      return PIPE_VIDEO_FEEDBACK_METADATA_TYPE_ENCODE_RESULT |
++             PIPE_VIDEO_FEEDBACK_METADATA_TYPE_AVERAGE_FRAME_QP;
++   default:
++      return 0;
++   }
++}
++
++static void
++feedback_free(struct nvenc_feedback *feedback)
++{
++   pipe_resource_reference(&feedback->destination, NULL);
++   free(feedback);
++}
++
++static void
++destroy_codec(struct pipe_video_codec *base)
++{
++   struct nvenc_codec *codec = (struct nvenc_codec *)base;
++
++   list_for_each_entry_safe(struct nvenc_feedback, feedback, &codec->pending,
++                            head) feedback_free(feedback);
++   nvenc_backend_destroy(codec->backend);
++   simple_mtx_destroy(&codec->lock);
++   free(codec);
++}
++
++static void
++begin_frame(struct pipe_video_codec *base, struct pipe_video_buffer *target,
++            struct pipe_picture_desc *picture)
++{
++   struct nvenc_codec *codec = (struct nvenc_codec *)base;
++   struct pipe_h264_enc_picture_desc *desc =
++      (struct pipe_h264_enc_picture_desc *)picture;
++   const bool inter = desc->picture_type == PIPE_H2645_ENC_PICTURE_TYPE_P;
++   const bool intra = desc->picture_type == PIPE_H2645_ENC_PICTURE_TYPE_I ||
++                      desc->picture_type == PIPE_H2645_ENC_PICTURE_TYPE_IDR;
++
++   const struct pipe_h264_enc_rate_control *rate = &desc->rate_ctrl[0];
++
++   codec->error = 0;
++   codec->qp = inter ? desc->quant_p_frames : desc->quant_i_frames;
++   codec->picture_type = intra ? NVENC_PICTURE_IDR : NVENC_PICTURE_P;
++   if (target->buffer_format != PIPE_FORMAT_NV12 || target->interlaced ||
++       (!inter && !intra) || codec->qp > 51 || picture->protected_playback)
++      codec->error = -ENOTSUP;
++   if (desc->num_slice_descriptors > 1)
++      codec->error = -ENOTSUP;
++   if (inter &&
++       (desc->num_ref_idx_l0_active_minus1 ||
++        desc->slice.num_ref_idx_l0_active_minus1 ||
++        desc->slice.ref_pic_list_modification_flag_l0 ||
++        desc->not_referenced || desc->is_ltr))
++      codec->error = -ENOTSUP;
++   if (desc->dpb_curr_pic >= desc->dpb_size ||
++       desc->dpb_curr_pic >= PIPE_H264_MAX_DPB_SIZE) {
++      codec->error = -EINVAL;
++   } else {
++      codec->frame_idx = desc->dpb[desc->dpb_curr_pic].frame_idx;
++   }
++   if (inter && codec->has_reference) {
++      const unsigned ref = desc->ref_list0[0];
++      if (ref == PIPE_H2645_LIST_REF_INVALID_ENTRY || ref >= desc->dpb_size ||
++          ref >= PIPE_H264_MAX_DPB_SIZE ||
++          desc->dpb[ref].frame_idx != codec->last_frame_idx ||
++          desc->l0_is_long_term[0])
++         codec->error = -ENOTSUP;
++   }
++
++   if (rate->rate_ctrl_method ==
++          PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT ||
++       rate->rate_ctrl_method ==
++          PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE) {
++      const unsigned min_qp =
++         rate->app_requested_qp_range ? rate->min_qp : 10;
++      const unsigned max_qp =
++         rate->app_requested_qp_range ? rate->max_qp : 51;
++
++      if (!rate->target_bitrate) {
++         codec->error = -EINVAL;
++      } else if (rate->rate_ctrl_method != codec->rc_method ||
++                 rate->target_bitrate != codec->rc_target ||
++                 rate->peak_bitrate != codec->rc_peak ||
++                 min_qp != codec->rc_min_qp || max_qp != codec->rc_max_qp) {
++         nvenc_rc_init(&codec->rc,
++                       rate->rate_ctrl_method ==
++                             PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE
++                          ? NVENC_RC_VBR
++                          : NVENC_RC_CBR,
++                       rate->target_bitrate, rate->peak_bitrate,
++                       rate->frame_rate_num, rate->frame_rate_den,
++                       rate->vbv_buffer_size, min_qp, max_qp,
++                       codec->qp ? codec->qp : 30);
++         codec->rc_method = rate->rate_ctrl_method;
++         codec->rc_target = rate->target_bitrate;
++         codec->rc_peak = rate->peak_bitrate;
++         codec->rc_min_qp = min_qp;
++         codec->rc_max_qp = max_qp;
++      }
++      codec->qp = nvenc_rc_qp(&codec->rc);
++   } else if (rate->rate_ctrl_method ==
++              PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE) {
++      codec->rc_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE;
++   } else {
++      codec->error = -ENOTSUP;
++   }
++
++   unsigned width = base->width, height = base->height;
++   if (desc->seq.enc_frame_cropping_flag) {
++      const uint64_t crop_width =
++         2ull * (desc->seq.enc_frame_crop_left_offset +
++                 desc->seq.enc_frame_crop_right_offset);
++      const uint64_t crop_height =
++         2ull * (desc->seq.enc_frame_crop_top_offset +
++                 desc->seq.enc_frame_crop_bottom_offset);
++      if (crop_width >= width || crop_height >= height) {
++         codec->error = -EINVAL;
++      } else {
++         width -= (unsigned)crop_width;
++         height -= (unsigned)crop_height;
++      }
++   }
++
++   const unsigned rate_num = desc->rate_ctrl[0].frame_rate_num;
++   const unsigned rate_den = desc->rate_ctrl[0].frame_rate_den;
++   if (!codec->error &&
++       (!codec->backend || width != codec->backend_width ||
++        height != codec->backend_height ||
++        rate_num != codec->backend_rate_num ||
++        rate_den != codec->backend_rate_den ||
++        backend_profile(base->profile) != codec->backend_profile)) {
++      nvenc_backend_destroy(codec->backend);
++      codec->backend = NULL;
++      codec->has_reference = false;
++      if (nvenc_backend_create(nouveau_screen(base->context->screen)->drm->fd,
++                               width, height, codec->qp, rate_num, rate_den,
++                               backend_profile(base->profile),
++                               &codec->backend)) {
++         codec->error = -EINVAL;
++      } else {
++         codec->backend_width = width;
++         codec->backend_height = height;
++         codec->backend_rate_num = rate_num;
++         codec->backend_rate_den = rate_den;
++         codec->backend_profile = backend_profile(base->profile);
++      }
++   }
++
++   if (picture->out_fence)
++      *picture->out_fence = NULL;
++}
++
++static bool
++surface_usable(const struct nvenc_codec *codec,
++               struct pipe_resource *const *resources,
++               struct nvenc_surface *surface)
++{
++   if (!debug_get_bool_option("NOUVEAU_NVENC_ZERO_COPY", true))
++      return false;
++   if (codec->zero_copy_disabled)
++      return false;
++
++   const struct nv50_miptree *luma = nv50_miptree(resources[0]);
++   const struct nv50_miptree *chroma = nv50_miptree(resources[1]);
++   const unsigned coded_height = align(codec->backend_height, 16);
++   const unsigned pitch = nvenc_backend_pitch(codec->backend);
++
++   if (!luma->base.bo || luma->base.bo != chroma->base.bo ||
++       luma->base.domain != NOUVEAU_BO_VRAM ||
++       luma->level[0].tile_mode != 0x10 ||
++       chroma->level[0].tile_mode != 0x10 || luma->level[0].pitch != pitch ||
++       chroma->level[0].pitch != pitch)
++      return false;
++
++   const uint64_t luma_offset = luma->base.offset + luma->level[0].offset;
++   const uint64_t chroma_offset =
++      chroma->base.offset + chroma->level[0].offset;
++   const uint64_t chroma_bytes =
++      (uint64_t)pitch * align(coded_height / 2, 16);
++   if ((luma->base.bo->offset | luma_offset | chroma_offset) & 0xff ||
++       chroma_offset < luma_offset + (uint64_t)pitch * coded_height ||
++       chroma_offset + chroma_bytes > luma->base.bo->size)
++      return false;
++
++   surface->handle = luma->base.bo->handle;
++   surface->address = luma->base.bo->offset;
++   surface->luma_offset = luma_offset;
++   surface->chroma_offset = chroma_offset;
++   surface->pitch = pitch;
++   return true;
++}
++
++static bool
++pad_surface(struct pipe_context *pipe, struct pipe_resource *const *resources,
++            unsigned width, unsigned height)
++{
++   for (unsigned plane = 0; plane < 2; plane++) {
++      struct pipe_resource *res = resources[plane];
++      const unsigned bpp = plane ? 2 : 1;
++      const unsigned visible_w = width >> plane, visible_h = height >> plane;
++      if (res->width0 < visible_w || res->height0 < visible_h)
++         return false;
++      const unsigned pad_w = res->width0 - visible_w,
++                     pad_h = res->height0 - visible_h;
++      struct pipe_transfer *transfer;
++      uint8_t *map;
++
++      if (pad_w) {
++         map = pipe_texture_map(pipe, res, 0, 0, PIPE_MAP_READ_WRITE,
++                                visible_w - 1, 0, pad_w + 1, visible_h,
++                                &transfer);
++         if (!map)
++            return false;
++         for (unsigned y = 0; y < visible_h; y++) {
++            uint8_t *row = map + (size_t)y * transfer->stride;
++            for (unsigned x = 1; x <= pad_w; x++)
++               memcpy(row + x * bpp, row, bpp);
++         }
++         pipe_texture_unmap(pipe, transfer);
++      }
++
++      if (pad_h) {
++         map = pipe_texture_map(pipe, res, 0, 0, PIPE_MAP_READ_WRITE, 0,
++                                visible_h - 1, res->width0, pad_h + 1,
++                                &transfer);
++         if (!map)
++            return false;
++         for (unsigned y = 1; y <= pad_h; y++)
++            memcpy(map + (size_t)y * transfer->stride, map,
++                   (size_t)res->width0 * bpp);
++         pipe_texture_unmap(pipe, transfer);
++      }
++   }
++   return true;
++}
++
++static void
++encode_bitstream(struct pipe_video_codec *base,
++                 struct pipe_video_buffer *source,
++                 struct pipe_resource *destination, void **feedback_out)
++{
++   struct nvenc_codec *codec = (struct nvenc_codec *)base;
++   struct pipe_context *pipe = base->context;
++   struct nvenc_feedback *feedback = CALLOC_STRUCT(nvenc_feedback);
++   struct pipe_resource *resources[VL_NUM_COMPONENTS] = {0};
++   struct pipe_transfer *transfers[2] = {0};
++   const uint8_t *maps[2] = {0};
++
++   *feedback_out = feedback;
++   if (!feedback) {
++      codec->error = -ENOMEM;
++      return;
++   }
++
++   feedback->qp = codec->qp;
++   pipe_resource_reference(&feedback->destination, destination);
++   simple_mtx_lock(&codec->lock);
++   list_addtail(&feedback->head, &codec->pending);
++   simple_mtx_unlock(&codec->lock);
++
++   if (codec->error || !codec->backend) {
++      feedback->error = codec->error ? codec->error : -EINVAL;
++      return;
++   }
++
++   source->get_resources(source, resources);
++   if (!resources[0] || !resources[1]) {
++      feedback->error = -EINVAL;
++      return;
++   }
++
++   struct nvenc_surface surface;
++   if (surface_usable(codec, resources, &surface)) {
++      if (!pad_surface(pipe, resources, codec->backend_width,
++                       codec->backend_height)) {
++         codec->zero_copy_disabled = true;
++         mesa_logw("zero-copy input padding failed; using upload path");
++      } else {
++         struct pipe_fence_handle *fence = NULL;
++         pipe->flush(pipe, &fence, 0);
++         bool ready = true;
++         if (fence) {
++            ready = pipe->screen->fence_finish(pipe->screen, pipe, fence,
++                                               OS_TIMEOUT_INFINITE);
++            pipe->screen->fence_reference(pipe->screen, &fence, NULL);
++         }
++         if (!ready) {
++            codec->zero_copy_disabled = true;
++            mesa_logw("zero-copy input sync timed out; using upload path");
++         } else {
++            feedback->error = nvenc_backend_submit_surface(
++               codec->backend, &surface, codec->qp, codec->picture_type,
++               &feedback->ticket);
++            if (!feedback->error) {
++               codec->last_frame_idx = codec->frame_idx;
++               codec->has_reference = true;
++               return;
++            }
++            if (feedback->error == -EBUSY)
++               return;
++            codec->zero_copy_disabled = true;
++            mesa_logw("zero-copy submission failed: %d; using upload path",
++                      feedback->error);
++            feedback->error = 0;
++         }
++      }
++   }
++
++   for (unsigned i = 0; i < 2; i++) {
++      maps[i] = pipe_texture_map(pipe, resources[i], 0, 0, PIPE_MAP_READ, 0,
++                                 0, codec->backend_width >> i,
++                                 codec->backend_height >> i, &transfers[i]);
++      if (!maps[i]) {
++         feedback->error = -EIO;
++         goto unmap;
++      }
++   }
++
++   feedback->error = nvenc_backend_submit(
++      codec->backend, maps[0], transfers[0]->stride, maps[1],
++      transfers[1]->stride, codec->qp, codec->picture_type,
++      &feedback->ticket);
++   if (!feedback->error) {
++      codec->last_frame_idx = codec->frame_idx;
++      codec->has_reference = true;
++   }
++
++unmap:
++   for (unsigned i = 0; i < 2; i++) {
++      if (transfers[i])
++         pipe_texture_unmap(pipe, transfers[i]);
++   }
++   if (feedback->error)
++      mesa_loge("frame submit failed: %d", feedback->error);
++}
++
++static int
++end_frame(struct pipe_video_codec *base, struct pipe_video_buffer *target,
++          struct pipe_picture_desc *picture)
++{
++   struct nvenc_codec *codec = (struct nvenc_codec *)base;
++
++   if (codec->error)
++      return codec->error;
++   base->context->flush(base->context, NULL, 0);
++   return 0;
++}
++
++static void
++flush(struct pipe_video_codec *base)
++{
++   base->context->flush(base->context, NULL, 0);
++}
++
++static void
++get_feedback(struct pipe_video_codec *base, void *data, unsigned *size,
++             struct pipe_enc_feedback_metadata *metadata)
++{
++   struct nvenc_codec *codec = (struct nvenc_codec *)base;
++   struct nvenc_feedback *feedback = data;
++   struct pipe_transfer *transfer = NULL;
++   size_t bytes = 0;
++
++   *size = 0;
++   simple_mtx_lock(&codec->lock);
++   list_del(&feedback->head);
++   simple_mtx_unlock(&codec->lock);
++
++   if (!feedback->error) {
++      void *map = pipe_buffer_map(base->context, feedback->destination,
++                                  PIPE_MAP_WRITE, &transfer);
++      if (!map) {
++         feedback->error = -EIO;
++      } else {
++         feedback->error =
++            nvenc_backend_collect(codec->backend, &feedback->ticket, map,
++                                  feedback->destination->width0, &bytes);
++         pipe_buffer_unmap(base->context, transfer);
++      }
++      if (feedback->error)
++         mesa_loge("frame failed: %d", feedback->error);
++   }
++
++   if (!feedback->error) {
++      *size = bytes;
++      if (codec->rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT ||
++          codec->rc_method == PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE)
++         nvenc_rc_update(&codec->rc, bytes);
++   }
++
++   if (metadata) {
++      memset(metadata, 0, sizeof(*metadata));
++      metadata->present_metadata =
++         PIPE_VIDEO_FEEDBACK_METADATA_TYPE_ENCODE_RESULT |
++         PIPE_VIDEO_FEEDBACK_METADATA_TYPE_AVERAGE_FRAME_QP;
++      metadata->encode_result =
++         feedback->error ? PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED
++                         : PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_OK;
++      metadata->average_frame_qp = feedback->qp;
++   }
++   feedback_free(feedback);
++}
++
++struct pipe_video_codec *
++nouveau_nvenc_create(struct pipe_context *pipe,
++                     const struct pipe_video_codec *templ)
++{
++   if (!nouveau_nvenc_param(nouveau_screen(pipe->screen), templ->profile,
++                            PIPE_VIDEO_CAP_SUPPORTED))
++      return NULL;
++
++   struct nvenc_codec *codec = CALLOC_STRUCT(nvenc_codec);
++   if (!codec)
++      return NULL;
++
++   codec->base = *templ;
++   pipe_reference_init(&codec->base.reference, 1);
++   codec->base.context = pipe;
++   codec->base.destroy = destroy_codec;
++   codec->base.begin_frame = begin_frame;
++   codec->base.encode_bitstream = encode_bitstream;
++   codec->base.end_frame = end_frame;
++   codec->base.flush = flush;
++   codec->base.get_feedback = get_feedback;
++   simple_mtx_init(&codec->lock, mtx_plain);
++   list_inithead(&codec->pending);
++   return &codec->base;
++}
++
++#else
++
++int
++nouveau_nvenc_param(struct nouveau_screen *screen,
++                    enum pipe_video_profile profile,
++                    enum pipe_video_cap param)
++{
++   return 0;
++}
++
++struct pipe_video_codec *
++nouveau_nvenc_create(struct pipe_context *pipe,
++                     const struct pipe_video_codec *templ)
++{
++   return NULL;
++}
++
++#endif
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc.h b/src/gallium/drivers/nouveau/nouveau_nvenc.h
+new file mode 100644
+index 00000000000..df5621a592c
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc.h
+@@ -0,0 +1,13 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
++ */
++#ifndef NOUVEAU_NVENC_ENCODER_H
++#define NOUVEAU_NVENC_ENCODER_H
++#include "pipe/p_video_codec.h"
++struct nouveau_screen;
++int nouveau_nvenc_param(struct nouveau_screen *, enum pipe_video_profile,
++                        enum pipe_video_cap);
++struct pipe_video_codec *
++nouveau_nvenc_create(struct pipe_context *, const struct pipe_video_codec *);
++#endif
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
+new file mode 100644
+index 00000000000..c43fc827e91
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
+@@ -0,0 +1,861 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
++ */
++#define MESA_LOG_TAG "nouveau-nvenc"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <time.h>
++#include <unistd.h>
++#include <linux/dma-buf.h>
++#include <poll.h>
++#include <sys/ioctl.h>
++#include <xf86drm.h>
++
++#include "drm-uapi/nouveau_drm.h"
++#include "nvif/ioctl.h"
++#include "nvif/class.h"
++#include "clc7b7.h"
++#include "util/log.h"
++#include "util/macros.h"
++#include "util/u_debug.h"
++
++#include "nouveau_nvenc_backend.h"
++#include "nouveau_nvenc_h264.h"
++
++#define NVENC_SLOTS 4
++#define NVENC_TIMEOUT_NS 5000000000ull
++
++enum slot_buffer {
++   SLOT_PUSH,
++   SLOT_FENCE,
++   SLOT_CONFIG,
++   SLOT_INPUT_Y,
++   SLOT_INPUT_UV,
++   SLOT_STATUS,
++   SLOT_BITSTREAM,
++   SLOT_BUFFERS
++};
++
++enum shared_buffer {
++   SHARED_RECON0_Y,
++   SHARED_RECON0_UV,
++   SHARED_RECON1_Y,
++   SHARED_RECON1_UV,
++   SHARED_HISTORY,
++   SHARED_COLOC0,
++   SHARED_COLOC1,
++   SHARED_MEPRED0,
++   SHARED_MEPRED1,
++   SHARED_BUFFERS
++};
++
++struct buffer {
++   struct drm_nouveau_gem_info info;
++   void *map;
++};
++
++struct slot {
++   struct buffer buffers[SLOT_BUFFERS];
++   struct nouveau_nvenc_h264_config config;
++   unsigned config_qp;
++   unsigned qp;
++   unsigned generation;
++   uint32_t seq;
++   unsigned recon_index;
++   enum nvenc_picture_type picture_type;
++   bool busy;
++   bool stale;
++};
++
++struct nvenc_backend {
++   int fd;
++   struct drm_nouveau_channel_alloc channel;
++   uint32_t object_handle;
++   struct buffer shared[SHARED_BUFFERS];
++   struct slot slots[NVENC_SLOTS];
++   unsigned width, height, coded_width, coded_height, pitch, level;
++   enum nvenc_profile profile;
++   unsigned sequence, frame_num, generation, frames, last_recon;
++   bool allocated, poisoned, has_reference;
++   pthread_mutex_t mutex;
++};
++
++DEBUG_GET_ONCE_NUM_OPTION(nvenc_fault_frame, "NOUVEAU_NVENC_FAULT_FRAME", 0)
++
++static uint32_t
++slot_domain(unsigned index)
++{
++   return index == SLOT_INPUT_Y || index == SLOT_INPUT_UV
++             ? NOUVEAU_GEM_DOMAIN_VRAM
++             : NOUVEAU_GEM_DOMAIN_GART;
++}
++
++static uint32_t
++shared_domain(unsigned index)
++{
++   return index <= SHARED_RECON1_UV
++             ? NOUVEAU_GEM_DOMAIN_VRAM
++             : NOUVEAU_GEM_DOMAIN_GART;
++}
++
++static unsigned
++recon_y(unsigned index)
++{
++   return index ? SHARED_RECON1_Y : SHARED_RECON0_Y;
++}
++
++static unsigned
++recon_uv(unsigned index)
++{
++   return index ? SHARED_RECON1_UV : SHARED_RECON0_UV;
++}
++
++static unsigned
++coloc(unsigned index)
++{
++   return index ? SHARED_COLOC1 : SHARED_COLOC0;
++}
++
++static unsigned
++mepred(unsigned index)
++{
++   return index ? SHARED_MEPRED1 : SHARED_MEPRED0;
++}
++
++static uint64_t
++now_ns(void)
++{
++   struct timespec time;
++   clock_gettime(CLOCK_MONOTONIC, &time);
++   return (uint64_t)time.tv_sec * 1000000000 + time.tv_nsec;
++}
++
++static int
++allocate(int fd, struct buffer *buffer, size_t bytes, uint32_t domain)
++{
++   struct drm_nouveau_gem_new request = {
++      .info.size = bytes,
++      .info.domain =
++         domain | NOUVEAU_GEM_DOMAIN_MAPPABLE |
++         (domain == NOUVEAU_GEM_DOMAIN_GART ? NOUVEAU_GEM_DOMAIN_COHERENT
++                                            : 0),
++      .align = 4096,
++   };
++   int ret =
++      drmCommandWriteRead(fd, DRM_NOUVEAU_GEM_NEW, &request, sizeof(request));
++   if (ret)
++      return ret;
++   buffer->info = request.info;
++   if (!buffer->info.handle ||
++       (buffer->info.domain &
++        (NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_VRAM)) != domain ||
++       buffer->info.size < bytes)
++      return -EINVAL;
++   buffer->map = mmap(NULL, buffer->info.size, PROT_READ | PROT_WRITE,
++                      MAP_SHARED, fd, buffer->info.map_handle);
++   if (buffer->map == MAP_FAILED) {
++      buffer->map = NULL;
++      return -errno;
++   }
++   memset(buffer->map, 0, buffer->info.size);
++   return 0;
++}
++
++static void
++release(int fd, struct buffer *buffer)
++{
++   if (buffer->map)
++      munmap(buffer->map, buffer->info.size);
++   if (buffer->info.handle)
++      drmCloseBufferHandle(fd, buffer->info.handle);
++}
++
++static void
++method(uint32_t **cursor, uint32_t address, uint32_t value)
++{
++   *(*cursor)++ = 0x20010000 | (4u << 13) | (address >> 2);
++   *(*cursor)++ = value;
++}
++
++static inline uint64_t
++gob_offset(unsigned x, unsigned y, unsigned pitch, unsigned height)
++{
++   return ((uint64_t)(y / (8 * height)) * (pitch / 64) * height +
++           (x / 64) * height + (y / 8) % height) *
++             512 +
++          (x % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x % 32 / 16) * 64 +
++          (y % 4) * 16 + x % 16;
++}
++
++static int
++make_config(struct nvenc_backend *s, struct slot *slot, unsigned qp)
++{
++   int ret =
++      nvenc_make_config(s->coded_width, s->coded_height, qp, &slot->config);
++   if (ret)
++      return ret;
++   nvenc_h264_surface_cfg_s *input = &slot->config.picture.input_cfg;
++   input->sfc_pitch = s->pitch;
++   input->sfc_pitch_chroma = s->pitch;
++   input->tiled_16x16 = 0;
++   input->block_height = 2;
++   nvenc_h264_surface_cfg_s *references[] = {
++      &slot->config.picture.refpic_cfg,
++      &slot->config.picture.outputpic_cfg,
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(references); i++) {
++      references[i]->sfc_pitch = s->pitch;
++      references[i]->sfc_pitch_chroma = s->pitch;
++      references[i]->tiled_16x16 = 1;
++      references[i]->block_height = 0;
++   }
++   slot->config.picture.sps_data.profile_idc = nvenc_profile_idc(s->profile);
++   slot->config.picture.pps_data.entropy_coding_mode_flag =
++      s->profile != NVENC_PROFILE_BASELINE;
++   slot->config.picture.pps_data.transform_8x8_mode_flag =
++      s->profile == NVENC_PROFILE_HIGH;
++   if (s->profile == NVENC_PROFILE_HIGH) {
++      slot->config.md.intra_luma8x8_mode_enable = 0x1ff;
++      slot->config.md.ip_search_mode |= 2;
++   }
++   slot->config_qp = qp;
++   return 0;
++}
++
++static void
++configure_picture(struct nouveau_nvenc_h264_config *config,
++                  enum nvenc_picture_type type, uint32_t sequence,
++                  uint32_t frame_num)
++{
++   nvenc_h264_drv_pic_setup_s *picture = &config->picture;
++   const bool idr = type == NVENC_PICTURE_IDR;
++
++   picture->pic_control.pic_type = idr ? 3 : 0;
++   picture->pic_control.ref_pic_flag = 1;
++   picture->pic_control.frame_num = idr ? 0 : frame_num & 0x0f;
++   picture->pic_control.idr_pic_id = idr ? sequence & 0xffff : 0;
++   picture->pic_control.l0[0] = idr ? -1 : 0;
++   picture->pic_control.l1[0] = -1;
++   config->slice.force_intra = idr;
++}
++
++static int
++channel_open(struct nvenc_backend *s)
++{
++   memset(&s->channel, 0, sizeof(s->channel));
++   s->channel.fb_ctxdma_handle = UINT32_MAX;
++   s->channel.tt_ctxdma_handle = NOUVEAU_FIFO_ENGINE_NVENC;
++   int ret = drmCommandWriteRead(s->fd, DRM_NOUVEAU_CHANNEL_ALLOC,
++                                 &s->channel, sizeof(s->channel));
++   if (ret)
++      return ret;
++   s->allocated = true;
++   const uint32_t handle = 0xbeefb7 + s->generation;
++   struct {
++      struct nvif_ioctl_v0 ioctl;
++      struct nvif_ioctl_new_v0 object;
++   } object = {
++      .ioctl = {.route = 0xff,
++                .token = s->channel.channel,
++                .type = NVIF_IOCTL_V0_NEW},
++      .object = {.handle = handle,
++                 .object = handle,
++                 .oclass = GK104_NVENC,
++                 .route = NVIF_IOCTL_V0_ROUTE_NVIF,
++                 .token = handle},
++   };
++   ret = drmCommandWrite(s->fd, DRM_NOUVEAU_NVIF, &object, sizeof(object));
++   if (!ret)
++      s->object_handle = handle;
++   return ret;
++}
++
++static int
++channel_close(struct nvenc_backend *s)
++{
++   if (!s->allocated)
++      return 0;
++   struct drm_nouveau_channel_free request = {.channel = s->channel.channel};
++   int ret = drmCommandWrite(s->fd, DRM_NOUVEAU_CHANNEL_FREE, &request,
++                             sizeof(request));
++   if (ret) {
++      mesa_loge("channel free failed: %d", ret);
++      return -EIO;
++   }
++   s->allocated = false;
++   return 0;
++}
++
++static int
++channel_reset(struct nvenc_backend *s)
++{
++   s->generation++;
++   s->has_reference = false;
++   for (unsigned i = 0; i < NVENC_SLOTS; i++)
++      s->slots[i].busy = false;
++   int ret = channel_close(s);
++   if (!ret)
++      ret = channel_open(s);
++   if (ret) {
++      mesa_loge("channel reset failed: %d", ret);
++      s->poisoned = true;
++      return -EIO;
++   }
++   return 0;
++}
++
++void
++nvenc_backend_destroy(struct nvenc_backend *s)
++{
++   if (!s)
++      return;
++   if (channel_close(s))
++      s->poisoned = true;
++   for (unsigned i = 0; i < NVENC_SLOTS; i++)
++      for (unsigned j = 0; j < SLOT_BUFFERS; j++)
++         release(s->fd, &s->slots[i].buffers[j]);
++   for (unsigned i = 0; i < SHARED_BUFFERS; i++)
++      release(s->fd, &s->shared[i]);
++   if (s->fd >= 0)
++      close(s->fd);
++   pthread_mutex_destroy(&s->mutex);
++   free(s);
++}
++
++int
++nvenc_backend_create(int fd, unsigned width, unsigned height, unsigned qp,
++                     unsigned frame_rate_num, unsigned frame_rate_den,
++                     enum nvenc_profile profile,
++                     struct nvenc_backend **output)
++{
++   if (fd < 0 || !output || *output || width < 160 || width > 1920 ||
++       height < 96 || height > 1088 || (width & 1) || (height & 1) || qp > 51)
++      return -EINVAL;
++   struct nvenc_backend *s = calloc(1, sizeof(*s));
++   if (!s)
++      return -ENOMEM;
++   s->fd = -1;
++   pthread_mutex_init(&s->mutex, NULL);
++   s->width = width;
++   s->height = height;
++   s->coded_width = (width + 15) & ~15u;
++   s->coded_height = (height + 15) & ~15u;
++   s->pitch = (width + 63) & ~63u;
++   s->profile = profile;
++   s->level =
++      nouveau_nvenc_h264_level(width, height, frame_rate_num, frame_rate_den);
++   s->fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++   int ret = s->fd < 0 ? -errno : 0;
++   if (ret)
++      goto fail;
++   ret = channel_open(s);
++   if (ret)
++      goto fail;
++   for (unsigned i = 0; i < SHARED_BUFFERS; i++) {
++      ret = allocate(s->fd, &s->shared[i], 4 << 20, shared_domain(i));
++      if (ret)
++         goto fail;
++   }
++   for (unsigned i = 0; i < NVENC_SLOTS; i++) {
++      for (unsigned j = 0; j < SLOT_BUFFERS; j++) {
++         size_t size = j <= SLOT_CONFIG ? 4096 : (4 << 20);
++         if (j == SLOT_STATUS)
++            size = (sizeof(nvenc_stat_data_s) + 4095) & ~(size_t)4095;
++         ret = allocate(s->fd, &s->slots[i].buffers[j], size, slot_domain(j));
++         if (ret)
++            goto fail;
++      }
++      ret = make_config(s, &s->slots[i], qp);
++      if (ret)
++         goto fail;
++   }
++   *output = s;
++   return 0;
++fail:
++   nvenc_backend_destroy(s);
++   return ret;
++}
++
++struct bits {
++   uint8_t data[128];
++   unsigned count;
++};
++
++static void
++put_bits(struct bits *b, unsigned v, unsigned n)
++{
++   for (unsigned i = n; i; i--) {
++      b->data[b->count / 8] |= ((v >> (i - 1)) & 1) << (7 - b->count % 8);
++      b->count++;
++   }
++}
++
++static void
++put_ue(struct bits *b, unsigned v)
++{
++   unsigned n = 1;
++   for (unsigned x = v + 1; x > 1; x >>= 1)
++      n++;
++   put_bits(b, 0, n - 1);
++   put_bits(b, v + 1, n);
++}
++
++static void
++put_se(struct bits *b, int v)
++{
++   put_ue(b, v <= 0 ? -2 * v : 2 * v - 1);
++}
++
++static size_t
++nal(struct bits *b, uint8_t type, uint8_t *out)
++{
++   put_bits(b, 1, 1);
++   while (b->count % 8)
++      put_bits(b, 0, 1);
++   memcpy(out, "\0\0\0\1", 4);
++   out[4] = type;
++   size_t used = 5;
++   unsigned zeros = 0;
++   for (unsigned i = 0; i < b->count / 8; i++) {
++      uint8_t value = b->data[i];
++      if (zeros == 2 && value <= 3) {
++         out[used++] = 3;
++         zeros = 0;
++      }
++      out[used++] = value;
++      zeros = value ? 0 : zeros + 1;
++   }
++   return used;
++}
++
++static size_t
++headers(const struct nvenc_backend *s, unsigned qp, uint8_t *out)
++{
++   struct bits a = {0}, b = {0};
++   const bool high = s->profile == NVENC_PROFILE_HIGH;
++
++   put_bits(&a, nvenc_profile_idc(s->profile), 8);
++   put_bits(&a, s->profile == NVENC_PROFILE_BASELINE ? 0xc0 : 0x00, 8);
++   put_bits(&a, s->level, 8);
++   put_ue(&a, 0);
++   if (high) {
++      put_ue(&a, 1);
++      put_ue(&a, 0);
++      put_ue(&a, 0);
++      put_bits(&a, 0, 1);
++      put_bits(&a, 0, 1);
++   }
++   put_ue(&a, 0);
++   put_ue(&a, 2);
++   put_ue(&a, 1);
++   put_bits(&a, 0, 1);
++   put_ue(&a, s->coded_width / 16 - 1);
++   put_ue(&a, s->coded_height / 16 - 1);
++   put_bits(&a, 1, 1);
++   put_bits(&a, 1, 1);
++   const bool crop =
++      s->width != s->coded_width || s->height != s->coded_height;
++   put_bits(&a, crop, 1);
++   if (crop) {
++      put_ue(&a, 0);
++      put_ue(&a, (s->coded_width - s->width) / 2);
++      put_ue(&a, 0);
++      put_ue(&a, (s->coded_height - s->height) / 2);
++   }
++   put_bits(&a, 0, 1);
++
++   put_ue(&b, 0);
++   put_ue(&b, 0);
++   put_bits(&b, s->profile != NVENC_PROFILE_BASELINE, 1);
++   put_bits(&b, 0, 1);
++   put_ue(&b, 0);
++   put_ue(&b, 0);
++   put_ue(&b, 0);
++   put_bits(&b, 0, 1);
++   put_bits(&b, 0, 2);
++   put_se(&b, (int)qp - 26);
++   put_se(&b, 0);
++   put_se(&b, 0);
++   put_bits(&b, 1, 1);
++   put_bits(&b, 0, 1);
++   put_bits(&b, 0, 1);
++   if (high) {
++      put_bits(&b, 1, 1);
++      put_bits(&b, 0, 1);
++      put_se(&b, 0);
++   }
++   size_t bytes = nal(&a, 0x67, out);
++   return bytes + nal(&b, 0x68, out + bytes);
++}
++
++static void
++upload(const struct nvenc_backend *s, struct slot *slot, const uint8_t *y,
++       unsigned y_pitch, const uint8_t *uv, unsigned uv_pitch)
++{
++   const uint8_t *planes[] = {y, uv};
++   const unsigned pitches[] = {y_pitch, uv_pitch};
++   for (unsigned plane = 0; plane < 2; plane++) {
++      uint8_t *map = slot->buffers[plane ? SLOT_INPUT_UV : SLOT_INPUT_Y].map;
++      for (unsigned row = 0; row < (s->coded_height >> plane); row++) {
++         unsigned source_y =
++            row < (s->height >> plane) ? row : (s->height >> plane) - 1;
++         for (unsigned x = 0; x < s->pitch; x++) {
++            unsigned source_x = x < s->width ? x
++                                             : s->width - (plane ? 2 : 1) +
++                                                  (plane ? x % 2 : 0);
++            map[gob_offset(x, row, s->pitch, 2)] =
++               planes[plane][(size_t)source_y * pitches[plane] + source_x];
++         }
++      }
++   }
++}
++
++static int
++push_frame(struct nvenc_backend *s, struct slot *slot,
++           const struct nvenc_surface *surface)
++{
++   struct buffer *push = &slot->buffers[SLOT_PUSH];
++   struct buffer *fence = &slot->buffers[SLOT_FENCE];
++   const uint64_t luma = surface ? surface->address + surface->luma_offset
++                                 : slot->buffers[SLOT_INPUT_Y].info.offset;
++   const uint64_t chroma = surface ? surface->address + surface->chroma_offset
++                                   : slot->buffers[SLOT_INPUT_UV].info.offset;
++   struct {
++      uint32_t method;
++      uint64_t address;
++   } addresses[] = {
++      {NVC7B7_SET_IN_DRV_PIC_SETUP, slot->buffers[SLOT_CONFIG].info.offset},
++      {NVC7B7_SET_IN_CUR_PIC, luma},
++      {NVC7B7_SET_IN_CUR_PIC_CHROMA_U, chroma},
++      {NVC7B7_SET_IN_CUR_PIC_CHROMA_V, chroma},
++      {NVC7B7_SET_OUT_REF_PIC_LUMA,
++       s->shared[recon_y(slot->recon_index)].info.offset},
++      {NVC7B7_SET_OUT_REF_PIC_CHROMA,
++       s->shared[recon_uv(slot->recon_index)].info.offset},
++      {NVC7B7_SET_IOHISTORY, s->shared[SHARED_HISTORY].info.offset},
++      {NVC7B7_SET_OUT_ENC_STATUS, slot->buffers[SLOT_STATUS].info.offset},
++      {NVC7B7_SET_OUT_BITSTREAM, slot->buffers[SLOT_BITSTREAM].info.offset},
++      {NVC7B7_SET_OUT_COLOC_DATA,
++       s->shared[coloc(slot->recon_index)].info.offset},
++   };
++   uint32_t *cursor = push->map;
++   method(&cursor, 0, s->object_handle);
++   method(&cursor, NVC7B7_SET_APPLICATION_ID, 1);
++   method(&cursor, NVC7B7_SET_CONTROL_PARAMS, 3);
++   method(&cursor, NVC7B7_SET_PICTURE_INDEX, slot->seq);
++   for (unsigned i = 0; i < ARRAY_SIZE(addresses); i++)
++      method(&cursor, addresses[i].method, addresses[i].address >> 8);
++   method(&cursor, NVC7B7_SET_IN_COLOC_DATA,
++          slot->picture_type == NVENC_PICTURE_P
++             ? s->shared[coloc(s->last_recon)].info.offset >> 8
++             : 0);
++   if (slot->picture_type == NVENC_PICTURE_P) {
++      method(&cursor, NVC7B7_SET_IN_REF_PIC0_LUMA,
++             s->shared[recon_y(s->last_recon)].info.offset >> 8);
++      method(&cursor, NVC7B7_SET_IN_REF_PIC0_CHROMA,
++             s->shared[recon_uv(s->last_recon)].info.offset >> 8);
++      method(&cursor, NVC7B7_SET_IN_MEPRED_DATA,
++             s->shared[mepred(s->last_recon)].info.offset >> 8);
++      method(&cursor, NVC7B7_SET_OUT_MEPRED_DATA,
++             s->shared[mepred(slot->recon_index)].info.offset >> 8);
++   }
++   method(&cursor, NVC7B7_EXECUTE, 0);
++   method(&cursor, NVC7B7_SEMAPHORE_A, fence->info.offset >> 32);
++   method(&cursor, NVC7B7_SEMAPHORE_B, fence->info.offset);
++   method(&cursor, NVC7B7_SEMAPHORE_C, slot->seq);
++   method(&cursor, NVC7B7_SEMAPHORE_D, 0);
++
++   struct bo_entry {
++      uint32_t handle;
++      uint64_t offset;
++      uint32_t domain;
++      bool read_only;
++   } list[20];
++   unsigned count = 0;
++#define ADD_BO(buf, dom, ro)                                                 \
++   (list[count++] =                                                          \
++       (struct bo_entry){(buf)->info.handle, (buf)->info.offset, dom, ro})
++   ADD_BO(push, NOUVEAU_GEM_DOMAIN_GART, true);
++   ADD_BO(fence, NOUVEAU_GEM_DOMAIN_GART, false);
++   ADD_BO(&slot->buffers[SLOT_CONFIG], NOUVEAU_GEM_DOMAIN_GART, true);
++   if (surface) {
++      list[count++] = (struct bo_entry){surface->handle, surface->address,
++                                        NOUVEAU_GEM_DOMAIN_VRAM, true};
++   } else {
++      ADD_BO(&slot->buffers[SLOT_INPUT_Y], NOUVEAU_GEM_DOMAIN_VRAM, true);
++      ADD_BO(&slot->buffers[SLOT_INPUT_UV], NOUVEAU_GEM_DOMAIN_VRAM, true);
++   }
++   ADD_BO(&slot->buffers[SLOT_STATUS], NOUVEAU_GEM_DOMAIN_GART, false);
++   ADD_BO(&slot->buffers[SLOT_BITSTREAM], NOUVEAU_GEM_DOMAIN_GART, false);
++   ADD_BO(&s->shared[recon_y(slot->recon_index)],
++          NOUVEAU_GEM_DOMAIN_VRAM, false);
++   ADD_BO(&s->shared[recon_uv(slot->recon_index)],
++          NOUVEAU_GEM_DOMAIN_VRAM, false);
++   ADD_BO(&s->shared[SHARED_HISTORY], NOUVEAU_GEM_DOMAIN_GART, false);
++   ADD_BO(&s->shared[coloc(slot->recon_index)], NOUVEAU_GEM_DOMAIN_GART,
++          false);
++   ADD_BO(&s->shared[mepred(slot->recon_index)], NOUVEAU_GEM_DOMAIN_GART,
++          false);
++   if (slot->picture_type == NVENC_PICTURE_P) {
++      ADD_BO(&s->shared[recon_y(s->last_recon)],
++             NOUVEAU_GEM_DOMAIN_VRAM, true);
++      ADD_BO(&s->shared[recon_uv(s->last_recon)],
++             NOUVEAU_GEM_DOMAIN_VRAM, true);
++      ADD_BO(&s->shared[coloc(s->last_recon)], NOUVEAU_GEM_DOMAIN_GART, true);
++      ADD_BO(&s->shared[mepred(s->last_recon)], NOUVEAU_GEM_DOMAIN_GART,
++             true);
++   }
++#undef ADD_BO
++   struct drm_nouveau_gem_pushbuf_bo bos[ARRAY_SIZE(list)] = {0};
++   for (unsigned i = 0; i < count; i++) {
++      bos[i] = (struct drm_nouveau_gem_pushbuf_bo){
++         .handle = list[i].handle,
++         .read_domains = list[i].domain,
++         .write_domains = list[i].read_only ? 0 : list[i].domain,
++         .valid_domains = list[i].domain,
++         .presumed = {.valid = 1,
++                      .domain = list[i].domain,
++                      .offset = list[i].offset},
++      };
++   }
++   struct drm_nouveau_gem_pushbuf_push segment = {
++      .bo_index = 0,
++      .length = (cursor - (uint32_t *)push->map) * 4,
++   };
++   struct drm_nouveau_gem_pushbuf submit = {
++      .channel = s->channel.channel,
++      .nr_buffers = count,
++      .buffers = (uintptr_t)bos,
++      .nr_push = 1,
++      .push = (uintptr_t)&segment,
++   };
++   __atomic_thread_fence(__ATOMIC_SEQ_CST);
++   int ret = drmCommandWriteRead(s->fd, DRM_NOUVEAU_GEM_PUSHBUF, &submit,
++                                 sizeof(submit));
++   if (ret)
++      return ret;
++   for (unsigned i = 0; i < count; i++) {
++      if (bos[i].presumed.valid && bos[i].presumed.offset == list[i].offset)
++         continue;
++      if (surface && list[i].handle == surface->handle)
++         slot->stale = true;
++      else
++         return -EIO;
++   }
++   return 0;
++}
++
++static int
++surface_wait(int fd, uint32_t handle)
++{
++   int dmabuf = -1;
++   if (drmPrimeHandleToFD(fd, handle, DRM_CLOEXEC, &dmabuf))
++      return -errno;
++
++   struct dma_buf_export_sync_file export = {.flags = DMA_BUF_SYNC_READ,
++                                             .fd = -1};
++   int ret =
++      ioctl(dmabuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &export) ? -errno : 0;
++   close(dmabuf);
++   if (ret)
++      return ret;
++
++   struct pollfd pfd = {.fd = export.fd, .events = POLLIN};
++   ret = poll(&pfd, 1, 5000);
++   close(export.fd);
++   return ret > 0 ? 0 : (ret == 0 ? -ETIMEDOUT : -errno);
++}
++
++static int
++submit(struct nvenc_backend *s, const uint8_t *y, unsigned y_pitch,
++       const uint8_t *uv, unsigned uv_pitch,
++       const struct nvenc_surface *surface, unsigned qp,
++       enum nvenc_picture_type type, struct nvenc_ticket *ticket)
++{
++   pthread_mutex_lock(&s->mutex);
++   int ret = 0;
++   struct slot *slot = NULL;
++   if (s->poisoned) {
++      ret = -EIO;
++      goto done;
++   }
++   for (unsigned i = 0; i < NVENC_SLOTS; i++) {
++      if (!s->slots[i].busy) {
++         slot = &s->slots[i];
++         ticket->slot = i;
++         break;
++      }
++   }
++   if (!slot) {
++      ret = -EBUSY;
++      goto done;
++   }
++   if (type == NVENC_PICTURE_P && !s->has_reference)
++      type = NVENC_PICTURE_IDR;
++   if (slot->config_qp != qp && (ret = make_config(s, slot, qp)))
++      goto done;
++   if (surface) {
++      ret = surface_wait(s->fd, surface->handle);
++      if (ret)
++         goto done;
++   } else {
++      upload(s, slot, y, y_pitch, uv, uv_pitch);
++   }
++
++   struct nouveau_nvenc_h264_config config = slot->config;
++   slot->picture_type = type;
++   slot->recon_index = s->has_reference ? 1 - s->last_recon : 0;
++   slot->seq = ++s->sequence;
++   if (!slot->seq)
++      slot->seq = ++s->sequence;
++   if (type == NVENC_PICTURE_IDR)
++      s->frame_num = 0;
++   else
++      s->frame_num = (s->frame_num + 1) & 0x0f;
++   configure_picture(&config, type, slot->seq, s->frame_num);
++   const unsigned fault_frame = debug_get_option_nvenc_fault_frame();
++   if (fault_frame && ++s->frames == fault_frame) {
++      mesa_logw("injecting fault on frame %u", s->frames);
++      memset(&config.me, 0, sizeof(config.me));
++      memset(&config.md, 0, sizeof(config.md));
++      memset(&config.quant, 0, sizeof(config.quant));
++      memset(&config.slice, 0, sizeof(config.slice));
++   }
++   memcpy(slot->buffers[SLOT_CONFIG].map, &config, sizeof(config));
++   memset(slot->buffers[SLOT_STATUS].map, 0xcd, 128);
++   __atomic_store_n((uint32_t *)slot->buffers[SLOT_FENCE].map, 0,
++                    __ATOMIC_RELEASE);
++   slot->qp = qp;
++   slot->stale = false;
++   slot->generation = s->generation;
++   ret = push_frame(s, slot, surface);
++   if (ret) {
++      channel_reset(s);
++      goto done;
++   }
++   s->last_recon = slot->recon_index;
++   s->has_reference = true;
++   slot->busy = true;
++   ticket->generation = slot->generation;
++   ticket->seq = slot->seq;
++done:
++   pthread_mutex_unlock(&s->mutex);
++   return ret;
++}
++
++int
++nvenc_backend_submit(struct nvenc_backend *s, const uint8_t *y,
++                     unsigned y_pitch, const uint8_t *uv, unsigned uv_pitch,
++                     unsigned qp, enum nvenc_picture_type type,
++                     struct nvenc_ticket *ticket)
++{
++   if (!s || !y || !uv || !ticket || qp > 51 || y_pitch < s->width ||
++       uv_pitch < s->width)
++      return -EINVAL;
++   return submit(s, y, y_pitch, uv, uv_pitch, NULL, qp, type, ticket);
++}
++
++unsigned
++nvenc_backend_pitch(const struct nvenc_backend *s)
++{
++   return s->pitch;
++}
++
++int
++nvenc_backend_submit_surface(struct nvenc_backend *s,
++                             const struct nvenc_surface *surface, unsigned qp,
++                             enum nvenc_picture_type type,
++                             struct nvenc_ticket *ticket)
++{
++   if (!s || !surface || !ticket || qp > 51 || !surface->handle ||
++       surface->pitch != s->pitch || (surface->address & 0xff) ||
++       (surface->luma_offset & 0xff) || (surface->chroma_offset & 0xff))
++      return -EINVAL;
++   return submit(s, NULL, 0, NULL, 0, surface, qp, type, ticket);
++}
++
++int
++nvenc_backend_collect(struct nvenc_backend *s,
++                      const struct nvenc_ticket *ticket, void *output,
++                      size_t capacity, size_t *bytes)
++{
++   if (!s || !ticket || !output || !bytes || ticket->slot >= NVENC_SLOTS)
++      return -EINVAL;
++   *bytes = 0;
++   struct slot *slot = &s->slots[ticket->slot];
++   pthread_mutex_lock(&s->mutex);
++   int ret = 0;
++   if (ticket->generation != s->generation || !slot->busy ||
++       slot->seq != ticket->seq) {
++      ret = -EIO;
++      goto done;
++   }
++   pthread_mutex_unlock(&s->mutex);
++
++   volatile uint32_t *fence = slot->buffers[SLOT_FENCE].map;
++   const uint64_t deadline = now_ns() + NVENC_TIMEOUT_NS;
++   bool signalled = true;
++   while (__atomic_load_n(fence, __ATOMIC_ACQUIRE) != ticket->seq) {
++      if (now_ns() >= deadline) {
++         signalled = false;
++         break;
++      }
++      struct timespec sleep = {.tv_nsec = 50000};
++      nanosleep(&sleep, NULL);
++   }
++
++   pthread_mutex_lock(&s->mutex);
++   if (ticket->generation != s->generation) {
++      ret = -EIO;
++      goto done;
++   }
++   if (!signalled) {
++      ret = -ETIMEDOUT;
++      channel_reset(s);
++      goto done;
++   }
++   if (slot->stale) {
++      slot->busy = false;
++      s->has_reference = false;
++      ret = -EAGAIN;
++      goto done;
++   }
++   nvenc_pic_stat_s stat;
++   memcpy(&stat, slot->buffers[SLOT_STATUS].map, sizeof(stat));
++   const unsigned expected_pic_type =
++      slot->picture_type == NVENC_PICTURE_IDR ? 3 : 0;
++   if (stat.picture_index != ticket->seq || stat.error_status != 2 ||
++       stat.ucode_error_status || stat.pic_type != expected_pic_type ||
++       stat.num_slices != 1 || !stat.total_bit_count ||
++       stat.total_bit_count > (4u << 20) * 8) {
++      ret = -EIO;
++      channel_reset(s);
++      goto done;
++   }
++   uint8_t parameter_sets[256];
++   const size_t prefix = headers(s, slot->qp, parameter_sets);
++   const size_t coded = (stat.total_bit_count + 7) / 8;
++   if (prefix + coded > capacity) {
++      ret = -ENOSPC;
++      slot->busy = false;
++      goto done;
++   }
++   memcpy(output, parameter_sets, prefix);
++   memcpy((uint8_t *)output + prefix, slot->buffers[SLOT_BITSTREAM].map,
++          coded);
++   *bytes = prefix + coded;
++   slot->busy = false;
++done:
++   pthread_mutex_unlock(&s->mutex);
++   return ret;
++}
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h
+new file mode 100644
+index 00000000000..325dd9fc991
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h
+@@ -0,0 +1,71 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
++ */
++#ifndef NOUVEAU_NVENC_BACKEND_H
++#define NOUVEAU_NVENC_BACKEND_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#define NVENC_MAX_OUTPUT ((4u << 20) + 256u)
++
++struct nouveau_nvenc_h264_config;
++
++enum nvenc_profile {
++   NVENC_PROFILE_BASELINE,
++   NVENC_PROFILE_MAIN,
++   NVENC_PROFILE_HIGH,
++};
++
++enum nvenc_picture_type {
++   NVENC_PICTURE_IDR,
++   NVENC_PICTURE_P,
++};
++
++static inline unsigned
++nvenc_profile_idc(enum nvenc_profile profile)
++{
++   return profile == NVENC_PROFILE_HIGH   ? 100
++          : profile == NVENC_PROFILE_MAIN ? 77
++                                          : 66;
++}
++struct nvenc_backend;
++
++struct nvenc_surface {
++   uint32_t handle;
++   uint64_t address;
++   uint32_t luma_offset;
++   uint32_t chroma_offset;
++   unsigned pitch;
++};
++
++struct nvenc_ticket {
++   unsigned slot;
++   unsigned generation;
++   uint32_t seq;
++};
++
++int nvenc_make_config(unsigned width, unsigned height, unsigned qp,
++                      struct nouveau_nvenc_h264_config *output);
++
++int nvenc_backend_create(int fd, unsigned width, unsigned height, unsigned qp,
++                         unsigned frame_rate_num, unsigned frame_rate_den,
++                         enum nvenc_profile profile,
++                         struct nvenc_backend **output);
++int nvenc_backend_submit(struct nvenc_backend *s, const uint8_t *y,
++                         unsigned y_pitch, const uint8_t *uv,
++                         unsigned uv_pitch, unsigned qp,
++                         enum nvenc_picture_type type,
++                         struct nvenc_ticket *ticket);
++int nvenc_backend_submit_surface(struct nvenc_backend *s,
++                                 const struct nvenc_surface *surface,
++                                 unsigned qp, enum nvenc_picture_type type,
++                                 struct nvenc_ticket *ticket);
++unsigned nvenc_backend_pitch(const struct nvenc_backend *s);
++int nvenc_backend_collect(struct nvenc_backend *s,
++                          const struct nvenc_ticket *ticket, void *output,
++                          size_t capacity, size_t *bytes);
++void nvenc_backend_destroy(struct nvenc_backend *s);
++
++#endif
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_config.c b/src/gallium/drivers/nouveau/nouveau_nvenc_config.c
+new file mode 100644
+index 00000000000..c8b50142e91
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_config.c
+@@ -0,0 +1,34 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
++ * libnvcuvid.so.615.78.08 SHA-256
++ * 6a3595cd70645bf07cf4af5a91d709d1a91bc940dd8cb0a82868ca8be0967a5e
++ */
++#include <errno.h>
++#include <string.h>
++
++#include "nouveau_nvenc_backend.h"
++#include "nouveau_nvenc_h264.h"
++#include "nouveau_nvenc_tables.h"
++
++int
++nvenc_make_config(unsigned width, unsigned height, unsigned qp,
++                  struct nouveau_nvenc_h264_config *output)
++{
++   if (!output || qp > 51 || width < 128 || width > 1920 || height < 96 ||
++       height > 1088 || (width & 15) || (height & 15))
++      return -EINVAL;
++   struct nouveau_nvenc_h264_config config;
++   if (!nouveau_nvenc_h264_idr_config(&config, width, height, qp, 4u << 20,
++                                      4u << 20, false))
++      return -EIO;
++   const unsigned mb_w = width / 16, mb = mb_w * (height / 16);
++   config.picture.pic_control.hist_buf_size = (mb_w * 384u + 255u) & ~255u;
++   config.picture.gpTimer_timeout_val = 46080u * (mb > 3600u ? mb : 3600u);
++   unsigned char *bytes = (unsigned char *)&config;
++   for (unsigned r = 0; r < nvenc_overlay_run_count; r++)
++      memcpy(bytes + nvenc_overlay_runs[r].offset,
++             nvenc_overlay_runs[r].bytes, nvenc_overlay_runs[r].length);
++   *output = config;
++   return 0;
++}
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c
+new file mode 100644
+index 00000000000..b800d0531c9
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c
+@@ -0,0 +1,278 @@
++#include <stddef.h>
++#include <string.h>
++
++#include "nouveau_nvenc_h264.h"
++
++_Static_assert(NV_NVENC_DRV_MAGIC_VALUE == 0x90b70006, "GK104 NVENC magic");
++_Static_assert(sizeof(nvenc_h264_surface_cfg_s) == 32, "surface configuration ABI");
++_Static_assert(sizeof(nvenc_h264_drv_pic_setup_s) == 512, "picture setup ABI");
++_Static_assert(sizeof(nvenc_h264_slice_control_s) == 128, "slice setup ABI");
++_Static_assert(sizeof(nvenc_pic_stat_s) == 128, "picture feedback ABI");
++_Static_assert(offsetof(struct nouveau_nvenc_h264_config, slice) ==
++               NOUVEAU_NVENC_H264_PICTURE_RESERVED_BYTES, "reserved picture prefix");
++
++unsigned
++nouveau_nvenc_h264_level(unsigned width, unsigned height,
++                         unsigned frame_rate_num, unsigned frame_rate_den)
++{
++   static const struct {
++      uint8_t idc;
++      uint32_t max_mbps;
++      uint32_t max_fs;
++   } levels[] = {
++      { 10, 1485, 99 },       { 11, 3000, 396 },      { 12, 6000, 396 },
++      { 20, 11880, 396 },     { 21, 19800, 792 },
++      { 22, 20250, 1620 },    { 30, 40500, 1620 },    { 31, 108000, 3600 },
++      { 32, 216000, 5120 },   { 40, 245760, 8192 },   { 41, 245760, 8192 },
++      { 42, 522240, 8704 },   { 50, 589824, 22080 },  { 51, 983040, 36864 },
++      { 52, 2073600, 36864 },
++   };
++   if (!frame_rate_num || !frame_rate_den) {
++      frame_rate_num = 30;
++      frame_rate_den = 1;
++   }
++   const uint64_t mb_w = (width + 15) / 16, mb_h = (height + 15) / 16;
++   const uint64_t frame_size = mb_w * mb_h;
++   const uint64_t rate =
++      (frame_size * frame_rate_num + frame_rate_den - 1) / frame_rate_den;
++
++   for (unsigned i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
++      if (frame_size <= levels[i].max_fs && rate <= levels[i].max_mbps &&
++          mb_w * mb_w <= 8ull * levels[i].max_fs &&
++          mb_h * mb_h <= 8ull * levels[i].max_fs)
++         return levels[i].idc;
++   }
++   return 52;
++}
++
++bool
++nouveau_nvenc_h264_idr_config(struct nouveau_nvenc_h264_config *config,
++                              unsigned width, unsigned height, unsigned qp,
++                              unsigned bitstream_bytes, unsigned history_bytes,
++                              bool force_ipcm)
++{
++   if (!config || width < 128 || height < 96 || width > 1920 || height > 1088 ||
++       (width & 15) || (height & 15) || qp > 51 ||
++       bitstream_bytes < (uint64_t)width * height * 2 + 4096 ||
++       history_bytes < (uint64_t)(width / 16) * (height / 16) * H264_HIST_BLOCK_SIZE + 4096)
++      return false;
++
++   memset(config, 0, sizeof(*config));
++   nvenc_h264_drv_pic_setup_s *picture = &config->picture;
++   picture->magic = NV_NVENC_DRV_MAGIC_VALUE;
++   nvenc_h264_surface_cfg_s surface = {
++      .frame_width_minus1 = width - 1,
++      .frame_height_minus1 = height - 1,
++      .sfc_pitch = width,
++      .sfc_pitch_chroma = width,
++      .tiled_16x16 = 1,
++   };
++   picture->input_cfg = surface;
++   picture->refpic_cfg = surface;
++   picture->outputpic_cfg = surface;
++   picture->sps_data.profile_idc = 66;
++   picture->sps_data.level_idc = 40;
++   picture->sps_data.chroma_format_idc = 1;
++   picture->sps_data.pic_order_cnt_type = 2;
++   picture->sps_data.frame_mbs_only = 1;
++   picture->pps_data.pic_init_qp_minus26 = (int)qp - 26;
++   picture->pps_data.deblocking_filter_control_present_flag = 1;
++   picture->pic_control.pic_type = 3;
++   picture->pic_control.ref_pic_flag = 1;
++   picture->pic_control.slice_mode = 1;
++   picture->pic_control.codec = 3;
++   picture->pic_control.strips_in_frame = 1;
++   picture->pic_control.slice_encoding_row_num = height / 16;
++   picture->pic_control.bitstream_buf_size = bitstream_bytes;
++   picture->pic_control.hist_buf_size = history_bytes;
++   picture->pic_control.slice_control_offset = offsetof(struct nouveau_nvenc_h264_config, slice);
++   picture->pic_control.me_control_offset = offsetof(struct nouveau_nvenc_h264_config, me);
++   picture->pic_control.md_control_offset = offsetof(struct nouveau_nvenc_h264_config, md);
++   picture->pic_control.q_control_offset = offsetof(struct nouveau_nvenc_h264_config, quant);
++   picture->pic_control.wp_control_offset = offsetof(struct nouveau_nvenc_h264_config, weights);
++   for (unsigned i = 0; i < 8; i++) {
++      picture->pic_control.l0[i] = -1;
++      picture->pic_control.l1[i] = -1;
++   }
++   for (unsigned i = 0; i < 3; i++) {
++      picture->rate_control.QP[i] = qp;
++      picture->rate_control.minQP[i] = qp;
++      picture->rate_control.maxQP[i] = qp;
++      picture->rate_control.rhopbi[i] = 1 << 8;
++   }
++   picture->rate_control.framerate = 24;
++   picture->rate_control.buffersize = bitstream_bytes;
++   picture->rate_control.gop_length = 1;
++   picture->gpTimer_timeout_val = 81000000;
++   config->slice.num_mb = (width / 16) * (height / 16);
++   config->slice.qp_avr = qp;
++   config->slice.qp_slice_min = qp;
++   config->slice.qp_slice_max = qp;
++   config->slice.force_intra = 1;
++   config->slice.disable_deblocking_filter_idc = 1;
++   config->md.intra_luma4x4_mode_enable = 0x1ff;
++   config->md.intra_luma16x16_mode_enable = 0xf;
++   config->md.intra_chroma_mode_enable = 0xf;
++   config->md.early_intra_mode_control = 3;
++   config->md.ip_search_mode = 5;
++   config->md.force_ipcm = force_ipcm;
++   config->me.hint_type0 = 0;
++   config->me.hint_type1 = 1;
++   config->me.hint_type2 = 2;
++   config->me.hint_type3 = 3;
++   config->me.hint_type4 = 4;
++   return true;
++}
++
++bool
++nouveau_nvenc_h264_idr_feedback(const nvenc_pic_stat_s *feedback,
++                                bool completion_signalled, uint32_t picture_index,
++                                unsigned bitstream_bytes, unsigned *output_bytes)
++{
++   if (!feedback || !output_bytes || !completion_signalled ||
++       feedback->picture_index != picture_index || feedback->error_status ||
++       feedback->ucode_error_status || feedback->pic_type != 3 || feedback->num_slices != 1 ||
++       !feedback->total_bit_count ||
++       (uint64_t)feedback->total_bit_count > (uint64_t)bitstream_bytes * 8)
++      return false;
++   *output_bytes = ((uint64_t)feedback->total_bit_count + 7) / 8;
++   return true;
++}
++
++struct nvenc_h264_rbsp {
++   uint8_t data[32];
++   unsigned bits;
++   bool overflow;
++};
++
++static void
++nvenc_h264_bits(struct nvenc_h264_rbsp *rbsp, unsigned value, unsigned count)
++{
++   while (count) {
++      count--;
++      if (rbsp->bits == sizeof(rbsp->data) * 8) {
++         rbsp->overflow = true;
++         return;
++      }
++      rbsp->data[rbsp->bits / 8] |= ((value >> count) & 1) << (7 - rbsp->bits % 8);
++      rbsp->bits++;
++   }
++}
++
++static void
++nvenc_h264_ue(struct nvenc_h264_rbsp *rbsp, unsigned value)
++{
++   unsigned code = value + 1;
++   unsigned length = 1;
++   for (unsigned n = code; n > 1; n >>= 1)
++      length++;
++   nvenc_h264_bits(rbsp, 0, length - 1);
++   nvenc_h264_bits(rbsp, code, length);
++}
++
++static void
++nvenc_h264_se(struct nvenc_h264_rbsp *rbsp, int value)
++{
++   nvenc_h264_ue(rbsp, value <= 0 ? -2 * value : 2 * value - 1);
++}
++
++static size_t
++nvenc_h264_nal(struct nvenc_h264_rbsp *rbsp, uint8_t header, uint8_t *data)
++{
++   nvenc_h264_bits(rbsp, 1, 1);
++   while (rbsp->bits % 8)
++      nvenc_h264_bits(rbsp, 0, 1);
++   if (rbsp->overflow)
++      return 0;
++
++   data[0] = 0;
++   data[1] = 0;
++   data[2] = 0;
++   data[3] = 1;
++   data[4] = header;
++   size_t size = 5;
++   unsigned zeros = 0;
++   for (unsigned i = 0; i < rbsp->bits / 8; i++) {
++      uint8_t byte = rbsp->data[i];
++      if (zeros == 2 && byte <= 3) {
++         data[size++] = 3;
++         zeros = 0;
++      }
++      data[size++] = byte;
++      zeros = byte == 0 ? zeros + 1 : 0;
++   }
++   return size;
++}
++
++bool
++nouveau_nvenc_h264_idr_headers(const struct nouveau_nvenc_h264_config *config,
++                               uint8_t *data, size_t capacity, size_t *size)
++{
++   if (!config || !data || !size)
++      return false;
++   const nvenc_h264_drv_pic_setup_s *picture = &config->picture;
++   const nvenc_h264_sps_data_s *sps = &picture->sps_data;
++   const nvenc_h264_pps_data_s *pps = &picture->pps_data;
++   unsigned width = picture->input_cfg.frame_width_minus1 + 1;
++   unsigned height = picture->input_cfg.frame_height_minus1 + 1;
++   if (picture->magic != NV_NVENC_DRV_MAGIC_VALUE ||
++       width < 128 || width > 1920 || height < 96 || height > 1088 ||
++       (width & 15) || (height & 15) || sps->profile_idc != 66 || sps->level_idc != 40 ||
++       sps->chroma_format_idc != 1 || sps->pic_order_cnt_type != 2 ||
++       sps->log2_max_frame_num_minus4 || !sps->frame_mbs_only ||
++       sps->stereo_mvc_enable || sps->separate_colour_plane_flag ||
++       sps->lossless_qpprime_flag || pps->pic_param_set_id || pps->entropy_coding_mode_flag ||
++       pps->num_ref_idx_l0_active_minus1 || pps->num_ref_idx_l1_active_minus1 ||
++       pps->weighted_bipred_idc || pps->weighted_pred_flag || pps->pic_order_present_flag ||
++       pps->chroma_qp_index_offset || pps->second_chroma_qp_index_offset ||
++       pps->transform_8x8_mode_flag || pps->pic_init_qp_minus26 < -26 ||
++       pps->pic_init_qp_minus26 > 25 || picture->pic_control.bit_depth_minus_8 ||
++       picture->pic_control.pic_type != 3 || picture->pic_control.pic_struct ||
++       picture->pic_control.frame_num || picture->pic_control.codec != 3 ||
++       picture->refpic_cfg.frame_width_minus1 != width - 1 ||
++       picture->refpic_cfg.frame_height_minus1 != height - 1 ||
++       picture->outputpic_cfg.frame_width_minus1 != width - 1 ||
++       picture->outputpic_cfg.frame_height_minus1 != height - 1)
++      return false;
++
++   struct nvenc_h264_rbsp seq = {0}, pic = {0};
++   nvenc_h264_bits(&seq, 66, 8);
++   nvenc_h264_bits(&seq, 0xc0, 8);
++   nvenc_h264_bits(&seq, 40, 8);
++   nvenc_h264_ue(&seq, 0);
++   nvenc_h264_ue(&seq, 0);
++   nvenc_h264_ue(&seq, 2);
++   nvenc_h264_ue(&seq, 1);
++   nvenc_h264_bits(&seq, 0, 1);
++   nvenc_h264_ue(&seq, width / 16 - 1);
++   nvenc_h264_ue(&seq, height / 16 - 1);
++   nvenc_h264_bits(&seq, 1, 1);
++   nvenc_h264_bits(&seq, 1, 1);
++   nvenc_h264_bits(&seq, 0, 1);
++   nvenc_h264_bits(&seq, 0, 1);
++
++   nvenc_h264_ue(&pic, 0);
++   nvenc_h264_ue(&pic, 0);
++   nvenc_h264_bits(&pic, 0, 1);
++   nvenc_h264_bits(&pic, 0, 1);
++   nvenc_h264_ue(&pic, 0);
++   nvenc_h264_ue(&pic, 0);
++   nvenc_h264_ue(&pic, 0);
++   nvenc_h264_bits(&pic, 0, 1);
++   nvenc_h264_bits(&pic, 0, 2);
++   nvenc_h264_se(&pic, pps->pic_init_qp_minus26);
++   nvenc_h264_se(&pic, 0);
++   nvenc_h264_se(&pic, 0);
++   nvenc_h264_bits(&pic, pps->deblocking_filter_control_present_flag, 1);
++   nvenc_h264_bits(&pic, pps->constrained_intra_pred_flag, 1);
++   nvenc_h264_bits(&pic, 0, 1);
++
++   uint8_t output[128];
++   size_t seq_size = nvenc_h264_nal(&seq, 0x67, output);
++   size_t pic_size = nvenc_h264_nal(&pic, 0x68, output + seq_size);
++   if (!seq_size || !pic_size || capacity < seq_size + pic_size)
++      return false;
++   memcpy(data, output, seq_size + pic_size);
++   *size = seq_size + pic_size;
++   return true;
++}
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c.license b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c.license
+new file mode 100644
+index 00000000000..59d7f405ba7
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c.license
+@@ -0,0 +1 @@
++SPDX-License-Identifier: MIT
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h
+new file mode 100644
+index 00000000000..4bad8fa77e1
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h
+@@ -0,0 +1,35 @@
++#ifndef NOUVEAU_NVENC_H264_H
++#define NOUVEAU_NVENC_H264_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "nvenc_drv.h"
++
++#define NOUVEAU_NVENC_H264_PICTURE_RESERVED_BYTES 1024u
++
++struct nouveau_nvenc_h264_config {
++   nvenc_h264_drv_pic_setup_s picture;
++   uint8_t picture_padding[NOUVEAU_NVENC_H264_PICTURE_RESERVED_BYTES -
++                           sizeof(nvenc_h264_drv_pic_setup_s)];
++   _Alignas(64) nvenc_h264_slice_control_s slice;
++   _Alignas(64) nvenc_h264_me_control_s me;
++   _Alignas(64) nvenc_h264_md_control_s md;
++   _Alignas(64) nvenc_h264_quant_control_s quant;
++   _Alignas(64) nvenc_pred_weight_table_s weights;
++};
++
++unsigned nouveau_nvenc_h264_level(unsigned width, unsigned height,
++                                  unsigned frame_rate_num, unsigned frame_rate_den);
++bool nouveau_nvenc_h264_idr_config(struct nouveau_nvenc_h264_config *config,
++                                  unsigned width, unsigned height, unsigned qp,
++                                  unsigned bitstream_bytes, unsigned history_bytes,
++                                  bool force_ipcm);
++bool nouveau_nvenc_h264_idr_feedback(const nvenc_pic_stat_s *feedback,
++                                    bool completion_signalled, uint32_t picture_index,
++                                    unsigned bitstream_bytes, unsigned *output_bytes);
++bool nouveau_nvenc_h264_idr_headers(const struct nouveau_nvenc_h264_config *config,
++                                   uint8_t *data, size_t capacity, size_t *size);
++
++#endif
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h.license b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h.license
+new file mode 100644
+index 00000000000..59d7f405ba7
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h.license
+@@ -0,0 +1 @@
++SPDX-License-Identifier: MIT
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_rc.c b/src/gallium/drivers/nouveau/nouveau_nvenc_rc.c
+new file mode 100644
+index 00000000000..052b32f791f
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_rc.c
+@@ -0,0 +1,77 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++#include <math.h>
++
++#include "nouveau_nvenc_rc.h"
++
++#define NVENC_RC_MAX_STEP 4
++
++static int
++clamp_int(int v, int lo, int hi)
++{
++   return v < lo ? lo : v > hi ? hi : v;
++}
++
++void
++nvenc_rc_init(struct nvenc_rc *rc, enum nvenc_rc_mode mode,
++              unsigned target_bps, unsigned peak_bps, unsigned frame_rate_num,
++              unsigned frame_rate_den, unsigned vbv_bits, unsigned min_qp,
++              unsigned max_qp, unsigned initial_qp)
++{
++   if (!frame_rate_num || !frame_rate_den) {
++      frame_rate_num = 30;
++      frame_rate_den = 1;
++   }
++   if (max_qp > 51)
++      max_qp = 51;
++   if (min_qp > max_qp)
++      min_qp = max_qp;
++
++   rc->mode = mode;
++   rc->min_qp = min_qp;
++   rc->max_qp = max_qp;
++   rc->qp = clamp_int(initial_qp, min_qp, max_qp);
++   rc->target_bits = (double)target_bps * frame_rate_den / frame_rate_num;
++   rc->peak_bits = (double)(peak_bps > target_bps ? peak_bps : target_bps) *
++                   frame_rate_den / frame_rate_num;
++   rc->buffer_bits = 0;
++   rc->buffer_size = vbv_bits ? vbv_bits : rc->target_bits * 30;
++}
++
++unsigned
++nvenc_rc_qp(const struct nvenc_rc *rc)
++{
++   return rc->qp;
++}
++
++void
++nvenc_rc_update(struct nvenc_rc *rc, unsigned frame_bytes)
++{
++   if (rc->mode == NVENC_RC_CQP || rc->target_bits <= 0 || !frame_bytes)
++      return;
++
++   const double bits = (double)frame_bytes * 8;
++   const double frame_error = log2(bits / rc->target_bits);
++
++   rc->buffer_bits += bits - rc->target_bits;
++   if (rc->buffer_bits > rc->buffer_size)
++      rc->buffer_bits = rc->buffer_size;
++   if (rc->buffer_bits < -rc->buffer_size)
++      rc->buffer_bits = -rc->buffer_size;
++   const double fullness = rc->buffer_bits / rc->buffer_size;
++
++   double gain_frame = 0.5, gain_buffer = 1.0;
++   if (rc->mode == NVENC_RC_VBR) {
++      gain_frame = 0.25;
++      gain_buffer = 0.5;
++   }
++
++   double step = 6.0 * (gain_frame * frame_error + gain_buffer * fullness);
++   if (rc->mode == NVENC_RC_VBR && bits > rc->peak_bits)
++      step += 6.0 * log2(bits / rc->peak_bits);
++
++   const int delta =
++      clamp_int((int)lround(step), -NVENC_RC_MAX_STEP, NVENC_RC_MAX_STEP);
++   rc->qp = clamp_int(rc->qp + delta, rc->min_qp, rc->max_qp);
++}
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_rc.h b/src/gallium/drivers/nouveau/nouveau_nvenc_rc.h
+new file mode 100644
+index 00000000000..473e6b32954
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_rc.h
+@@ -0,0 +1,34 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef NOUVEAU_NVENC_RC_H
++#define NOUVEAU_NVENC_RC_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++enum nvenc_rc_mode {
++   NVENC_RC_CQP,
++   NVENC_RC_CBR,
++   NVENC_RC_VBR,
++};
++
++struct nvenc_rc {
++   enum nvenc_rc_mode mode;
++   unsigned min_qp, max_qp;
++   int qp;
++   double target_bits;
++   double peak_bits;
++   double buffer_bits;
++   double buffer_size;
++};
++
++void nvenc_rc_init(struct nvenc_rc *rc, enum nvenc_rc_mode mode,
++                   unsigned target_bps, unsigned peak_bps,
++                   unsigned frame_rate_num, unsigned frame_rate_den,
++                   unsigned vbv_bits, unsigned min_qp, unsigned max_qp,
++                   unsigned initial_qp);
++unsigned nvenc_rc_qp(const struct nvenc_rc *rc);
++void nvenc_rc_update(struct nvenc_rc *rc, unsigned frame_bytes);
++
++#endif
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_tables.c b/src/gallium/drivers/nouveau/nouveau_nvenc_tables.c
+new file mode 100644
+index 00000000000..0e7cf29ea68
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_tables.c
+@@ -0,0 +1,59 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
++ * libnvcuvid.so.615.78.08 SHA-256
++ * 6a3595cd70645bf07cf4af5a91d709d1a91bc940dd8cb0a82868ca8be0967a5e
++ */
++#include "nouveau_nvenc_tables.h"
++const struct nvenc_overlay_run nvenc_overlay_runs[] = {
++	{ 0x20, 1, (const unsigned char[]){0x02} },
++	{ 0x60, 1, (const unsigned char[]){0x02} },
++	{ 0xb8, 1, (const unsigned char[]){0x40} },
++	{ 0xba, 1, (const unsigned char[]){0x01} },
++	{ 0x19e, 1, (const unsigned char[]){0x00} },
++	{ 0x1a8, 1, (const unsigned char[]){0x9c} },
++	{ 0x1ae, 1, (const unsigned char[]){0x00} },
++	{ 0x1c3, 1, (const unsigned char[]){0x00} },
++	{ 0x1c6, 1, (const unsigned char[]){0x00} },
++	{ 0x1cb, 2, (const unsigned char[]){0x02,0x08} },
++	{ 0x1ce, 2, (const unsigned char[]){0xe8,0x03} },
++	{ 0x1d6, 1, (const unsigned char[]){0x40} },
++	{ 0x1fc, 1, (const unsigned char[]){0x00} },
++	{ 0x40b, 1, (const unsigned char[]){0x02} },
++	{ 0x480, 3, (const unsigned char[]){0x02,0x40,0x07} },
++	{ 0x48c, 4, (const unsigned char[]){0xac,0x26,0xa0,0x29} },
++	{ 0x497, 3, (const unsigned char[]){0xa2,0xb6,0x01} },
++	{ 0x4ad, 5, (const unsigned char[]){0x0c,0x0c,0xff,0x0c,0x0c} },
++	{ 0x4b4, 1, (const unsigned char[]){0x01} },
++	{ 0x4b9, 4, (const unsigned char[]){0x0c,0x1e,0x1e,0x0c} },
++	{ 0x4c0, 1, (const unsigned char[]){0x03} },
++	{ 0x4c5, 5, (const unsigned char[]){0x0c,0x0c,0xff,0x0c,0x0c} },
++	{ 0x4cc, 1, (const unsigned char[]){0x01} },
++	{ 0x4d1, 4, (const unsigned char[]){0x0c,0x1e,0x1e,0x0c} },
++	{ 0x4d8, 1, (const unsigned char[]){0x03} },
++	{ 0x4dd, 5, (const unsigned char[]){0x0c,0x0c,0xff,0x0c,0x0c} },
++	{ 0x4e4, 1, (const unsigned char[]){0x01} },
++	{ 0x4e9, 5, (const unsigned char[]){0x0c,0x0c,0xff,0x0c,0x0c} },
++	{ 0x4f0, 1, (const unsigned char[]){0x01} },
++	{ 0x4f5, 4, (const unsigned char[]){0x0c,0x1e,0x1e,0x0c} },
++	{ 0x4fc, 1, (const unsigned char[]){0x03} },
++	{ 0x512, 6, (const unsigned char[]){0x8c,0x08,0x49,0x56,0x1e,0x06} },
++	{ 0x544, 2, (const unsigned char[]){0x00,0x00} },
++	{ 0x547, 5, (const unsigned char[]){0x43,0x0f,0x0f,0x0f,0x08} },
++	{ 0x54e, 9, (const unsigned char[]){0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x02} },
++	{ 0x558, 8, (const unsigned char[]){0xfe,0xff,0xfc,0xff,0xfe,0xff,0xff,0xff} },
++	{ 0x564, 1, (const unsigned char[]){0x20} },
++	{ 0x566, 1, (const unsigned char[]){0x03} },
++	{ 0x568, 1, (const unsigned char[]){0x02} },
++	{ 0x56c, 1, (const unsigned char[]){0x09} },
++	{ 0x56e, 1, (const unsigned char[]){0x13} },
++	{ 0x572, 6, (const unsigned char[]){0xff,0xff,0xff,0xff,0xe2,0xbc} },
++	{ 0x57a, 4, (const unsigned char[]){0x89,0x88,0x19,0x01} },
++	{ 0x5c0, 7, (const unsigned char[]){0x6b,0x05,0xff,0xaa,0xaa,0xff,0x0f} },
++	{ 0x5c8, 3, (const unsigned char[]){0x0f,0x0f,0x0f} },
++	{ 0x5d0, 14, (const unsigned char[]){0xff,0x03,0x6e,0x03,0x34,0x03,0xaa,0x02,0x6e,0x03,0x34,0x03,0xaa,0x02} },
++	{ 0x5df, 5, (const unsigned char[]){0x02,0x34,0x03,0xaa,0x02} },
++	{ 0x5e5, 5, (const unsigned char[]){0x02,0x9a,0x01,0xaa,0x02} },
++	{ 0x5eb, 105, (const unsigned char[]){0x02,0x9a,0x01,0x9a,0x01,0xaa,0x02,0x4a,0x02,0x22,0x02,0xc8,0x01,0x4a,0x02,0x22,0x02,0xc8,0x01,0x56,0x01,0x22,0x02,0xc8,0x01,0x56,0x01,0x24,0x01,0xc8,0x01,0x56,0x01,0x24,0x01,0x12,0x01,0xaa,0x02,0x56,0x01,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01} },
++};
++const unsigned nvenc_overlay_run_count = 49;
+diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_tables.h b/src/gallium/drivers/nouveau/nouveau_nvenc_tables.h
+new file mode 100644
+index 00000000000..2674b5407a6
+--- /dev/null
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_tables.h
+@@ -0,0 +1,16 @@
++/*
++ * SPDX-License-Identifier: MIT
++ * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
++ */
++#ifndef NOUVEAU_NVENC_TABLES_H
++#define NOUVEAU_NVENC_TABLES_H
++
++struct nvenc_overlay_run {
++   unsigned offset, length;
++   const unsigned char *bytes;
++};
++
++extern const struct nvenc_overlay_run nvenc_overlay_runs[];
++extern const unsigned nvenc_overlay_run_count;
++
++#endif
+diff --git a/src/gallium/frontends/va/config.c b/src/gallium/frontends/va/config.c
+index c4572bd2c07..9fd5d1da0eb 100644
+--- a/src/gallium/frontends/va/config.c
++++ b/src/gallium/frontends/va/config.c
+@@ -301,8 +301,18 @@ vlVaGetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint en
+             int supports_qvbr = pscreen->get_video_param(pscreen, ProfileToPipe(profile),
+                                              PIPE_VIDEO_ENTRYPOINT_ENCODE,
+                                              PIPE_VIDEO_CAP_ENC_RATE_CONTROL_QVBR);
+-            if (supports_qvbr > 0)
+-               value |= VA_RC_QVBR;
++             if (supports_qvbr > 0)
++                value |= VA_RC_QVBR;
++             int modes = pscreen->get_video_param(pscreen, ProfileToPipe(profile),
++                                                  PIPE_VIDEO_ENTRYPOINT_ENCODE,
++                                                  PIPE_VIDEO_CAP_ENC_RATE_CONTROL_MODES);
++             if (modes > 0) {
++                value = 0;
++                if (modes & (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE)) value |= VA_RC_CQP;
++                if (modes & (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT)) value |= VA_RC_CBR;
++                if (modes & (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_VARIABLE)) value |= VA_RC_VBR;
++                if (modes & (1 << PIPE_H2645_ENC_RATE_CONTROL_METHOD_QUALITY_VARIABLE)) value |= VA_RC_QVBR;
++             }
+          } break;
+          case VAConfigAttribEncRateControlExt:
+             value = pscreen->get_video_param(pscreen, ProfileToPipe(profile),
+@@ -314,8 +324,11 @@ vlVaGetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint en
+                value |= (1 << 8);   /* temporal_layer_bitrate_control_flag */
+             }
+             break;
+-         case VAConfigAttribEncPackedHeaders:
+-            value = VA_ENC_PACKED_HEADER_NONE;
++          case VAConfigAttribEncPackedHeaders:
++             value = VA_ENC_PACKED_HEADER_NONE;
++             if (pscreen->get_video_param(pscreen, ProfileToPipe(profile), PIPE_VIDEO_ENTRYPOINT_ENCODE,
++                                         PIPE_VIDEO_CAP_ENC_DRIVER_GENERATED_HEADERS))
++                break;
+             if ((u_reduce_video_profile(ProfileToPipe(profile)) == PIPE_VIDEO_FORMAT_MPEG4_AVC))
+                value |= ENC_PACKED_HEADERS_H264;
+             else if ((u_reduce_video_profile(ProfileToPipe(profile)) == PIPE_VIDEO_FORMAT_HEVC))
+diff --git a/src/gallium/include/pipe/p_video_enums.h b/src/gallium/include/pipe/p_video_enums.h
+index 021064eeea7..4fa3aec67e3 100644
+--- a/src/gallium/include/pipe/p_video_enums.h
++++ b/src/gallium/include/pipe/p_video_enums.h
+@@ -258,6 +258,8 @@ enum pipe_video_cap
+     * picture can be read directly.
+     */
+    PIPE_VIDEO_CAP_ENC_READABLE_RECONSTRUCTED_PICTURE = 69,
++   PIPE_VIDEO_CAP_ENC_RATE_CONTROL_MODES = 70,
++   PIPE_VIDEO_CAP_ENC_DRIVER_GENERATED_HEADERS = 71,
+ };
+ 
+ enum pipe_video_h264_enc_dbk_filter_mode_flags
+diff --git a/src/nouveau/drm/nvif/class.h b/src/nouveau/drm/nvif/class.h
+--- a/src/nouveau/drm/nvif/class.h
++++ b/src/nouveau/drm/nvif/class.h
+@@ -48,2 +48,3 @@
+ #define GK104_DISP                                    /* cl5070.h */ 0x00009170
++#define GK104_NVENC                                                0x000090b7
+ #define GK110_DISP                                    /* cl5070.h */ 0x00009270
+diff --git a/src/gallium/drivers/nouveau/nouveau_vp3_video.c b/src/gallium/drivers/nouveau/nouveau_vp3_video.c
+--- a/src/gallium/drivers/nouveau/nouveau_vp3_video.c
++++ b/src/gallium/drivers/nouveau/nouveau_vp3_video.c
+@@ -31,6 +31,7 @@
+ #include "nouveau_screen.h"
+ #include "nouveau_context.h"
+ #include "nouveau_vp3_video.h"
++#include "nouveau_nvenc.h"
+ 
+ #include "util/u_video.h"
+ #include "util/format/u_format.h"
+@@ -504,2 +505,4 @@
+ {
++   if (entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE)
++      return nouveau_nvenc_param(nouveau_screen(pscreen), profile, param);
+    const int chipset = nouveau_screen(pscreen)->device->chipset;
+diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_video.c b/src/gallium/drivers/nouveau/nvc0/nvc0_video.c
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_video.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_video.c
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include "nvc0/nvc0_video.h"
++#include "nouveau_nvenc.h"
+ 
+ #include "util/u_sampler.h"
+ #include "util/format/u_format.h"
+@@ -96,2 +97,4 @@
+ {
++   if (templ->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE)
++      return nouveau_nvenc_create(context, templ);
+    struct nvc0_context *nvc0 = nvc0_context(context);

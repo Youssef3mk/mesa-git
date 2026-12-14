@@ -43,21 +43,24 @@
 %global with_mesa_tools 0
 %global with_xlib_lease 1
 
-%global commit c4ab4610147ea70bd04a1dd192c67482d59e09c1
-%global shortcommit c4ab461
+%global commit 75f1cf64e0c793b5b29dea76f7442a3f542098eb
+%global shortcommit 75f1cf6
 
 Name:           mesa
 Summary:        Mesa graphics libraries (Custom build: i915, nvk, rusticl, nouveau, va)
-Version:        28.15
-Release:        0.26112.git%{shortcommit}%{?dist}
+Version:        28.16
+Release:        0.26113.git%{shortcommit}%{?dist}
 
 License:        MIT AND BSD-3-Clause AND SGI-B-2.0
 URL:            http://www.mesa3d.org
 
 Source0:        https://gitlab.freedesktop.org/mesa/mesa/-/archive/%{commit}.tar.gz#/mesa-%{commit}.tar.gz
-Patch0:         video.patch
-Patch1:         va.patch
-Patch2:         vk.patch
+
+Patch0:         va.patch
+Patch1:         vk.patch
+Patch2:         video.patch
+Patch3:         0001-mesa-nouveau-gk104-nvenc-channel.patch
+Patch4:         0002-mesa-gk104-h264-encode.patch
 
 
 
@@ -295,6 +298,7 @@ export MESON_PACKAGE_CACHE_DIR="%{cargo_registry}/"
 %meson \
   -Dplatforms=x11,wayland \
   -Dgallium-drivers=softpipe,llvmpipe,i915,nouveau,zink \
+  -Dnouveau-nvenc=true \
   -Dgallium-d3d12-video=disabled \
   --wrap-mode=default \
   -Dandroid-libbacktrace=disabled \

@@ -1,0 +1,20 @@
+From: Copilot <223556219+Copilot@users.noreply.github.com>
+Subject: [PATCH] nouveau: add GK104 NVENC FIFO engine selector
+
+The Nouveau legacy channel allocation ABI uses tt_ctxdma_handle to select a
+Kepler engine.  Reserve the matching selector in Mesa's copy of the UAPI
+header so Gallium can request the NVENC runlist.
+
+---
+ include/drm-uapi/nouveau_drm.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/include/drm-uapi/nouveau_drm.h b/include/drm-uapi/nouveau_drm.h
+--- a/include/drm-uapi/nouveau_drm.h
++++ b/include/drm-uapi/nouveau_drm.h
+@@ -90,4 +90,5 @@
+ #define NOUVEAU_FIFO_ENGINE_CE  0x30
+ #define NOUVEAU_FIFO_ENGINE_NVDEC 0x300
++#define NOUVEAU_FIFO_ENGINE_NVENC 0x400
+ 
+ struct drm_nouveau_channel_alloc {

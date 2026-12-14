@@ -1,51 +1,58 @@
-From ec3158087c224b9c3ba6e9a0062c4f0d6c467fde Mon Sep 17 00:00:00 2001
+From e1f2d6de6b64191150233b84b2b7470c4e6b431e Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Sun, 29 Nov 2026 00:48:06 +0100
-Subject: [PATCH 01/13] vl/compositor: don't weave progressive buffers in YUV
+Subject: [PATCH 01/11] vl/compositor: don't weave progressive buffers in YUV
  conversions
 
-set_yuv_layer() picks the weave shaders whenever the source is not
-deinterlaced with bob. They read a buffer as two fields in two layers,
-so on a progressive buffer every output line blends two lines of the
-frame. This is the path VA takes to convert or scale NV12 on drivers
-that composite with gfx shaders, such as nouveau.
+Without compute shaders, set_yuv_layer() falls through from
+VL_COMPOSITOR_NONE to the weave shaders. They read a buffer as two fields
+in two layers, so on a progressive buffer every output line blends two
+lines of the frame. This is the path VA takes to convert or scale NV12 on
+drivers that composite with gfx shaders, such as nouveau.
 
-Use the bob shaders, which sample one layer as it is, when the source
-is progressive.
+Use the bob shaders, which sample one layer as it is, for
+VL_COMPOSITOR_NONE. Only interlaced buffers reach the weave case.
 
 Generated-by: LLM
+Reviewed-by: David Rosca <david.rosca@amd.com>
 ---
- src/gallium/auxiliary/vl/vl_compositor.c | 7 ++++++-
- 1 file changed, 6 insertions(+), 1 deletion(-)
+ src/gallium/auxiliary/vl/vl_compositor.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
 
 diff --git a/src/gallium/auxiliary/vl/vl_compositor.c b/src/gallium/auxiliary/vl/vl_compositor.c
-index 5705f678623e..0614cbfc2831 100644
+index 5705f678623e..bce877dfc666 100644
 --- a/src/gallium/auxiliary/vl/vl_compositor.c
 +++ b/src/gallium/auxiliary/vl/vl_compositor.c
-@@ -400,7 +400,12 @@ set_yuv_layer(struct vl_compositor_state *s, struct vl_compositor *c,
-       FALLTHROUGH;
+@@ -386,6 +386,8 @@ set_yuv_layer(struct vl_compositor_state *s, struct vl_compositor *c,
+       break;
+ 
+    case VL_COMPOSITOR_NONE:
++      if (c->pipe_gfx_supported)
++          s->layers[layer].fs = y ? c->fs_yuv.bob.y : v ? c->fs_yuv.bob.v : c->fs_yuv.bob.uv;
+       if (c->pipe_cs_composit_supported) {
+          if (plane == VL_COMPOSITOR_PLANE_Y)
+             s->layers[layer].cs = c->cs_yuv.progressive.y;
+@@ -395,9 +397,8 @@ set_yuv_layer(struct vl_compositor_state *s, struct vl_compositor *c,
+             s->layers[layer].cs = c->cs_yuv.progressive.v;
+          else if (plane == VL_COMPOSITOR_PLANE_UV)
+             s->layers[layer].cs = c->cs_yuv.progressive.uv;
+-         break;
+       }
+-      FALLTHROUGH;
++      break;
  
     default:
--      if (c->pipe_gfx_supported)
-+      /* The weave shaders read the two fields of an interlaced buffer, the
-+       * bob ones read a single layer as it is.
-+       */
-+      if (c->pipe_gfx_supported && !buffer->interlaced)
-+          s->layers[layer].fs = y ? c->fs_yuv.bob.y : v ? c->fs_yuv.bob.v : c->fs_yuv.bob.uv;
-+      else if (c->pipe_gfx_supported)
-           s->layers[layer].fs = y ? c->fs_yuv.weave.y : v ? c->fs_yuv.weave.v : c->fs_yuv.weave.uv;
-       if (c->pipe_cs_composit_supported)
-           s->layers[layer].cs = (y) ? c->cs_yuv.weave.y : c->cs_yuv.weave.uv;
+       if (c->pipe_gfx_supported)
 -- 
 GitLab
 
 
-From 15074ac930a5edd0eef90bcac8354f234494bcc8 Mon Sep 17 00:00:00 2001
+From fdb6b27d8e024915d4a6787ff609aff9baebc05f Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Wed, 25 Nov 2026 20:35:35 +0100
-Subject: [PATCH 02/13] nvc0: create video buffers with modifiers
+Subject: [PATCH 02/11] nvc0: create video buffers with modifiers
 
 GStreamer's VA plugin reads the modifier of an exported surface and then
 allocates its surfaces with that modifier. nvc0 has no
@@ -169,11 +176,11 @@ index 9df9c33243c6..920e204df42d 100644
 GitLab
 
 
-From fd83a265b1933f17c44b8285ecaa84c82008125c Mon Sep 17 00:00:00 2001
+From 96f27b99ddc5881dd5ef6e15bd637962440d8307 Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Wed, 25 Nov 2026 14:43:13 +0100
-Subject: [PATCH 03/13] nouveau: give vp3 decoders progressive video buffers
+Subject: [PATCH 03/11] nouveau: give vp3 decoders progressive video buffers
 
 VP3 to VP5 only had interlaced video buffers, which the VA frontend can
 neither export nor derive images from, so players fall back to software
@@ -317,11 +324,14 @@ index 8a5295dfb19b..8c92b282a9b5 100644
 GitLab
 
 
-From b3180dab06745fb579e43f9f17541a53ae93506a Mon Sep 17 00:00:00 2001
+From 32d9f3f5e629b1bf048df2bfdaf49476a0f69c07 Mon Sep 17 00:00:00 2001
 From: Francesco Stimola
  <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
 Date: Wed, 25 Nov 2026 14:45:43 +0100
-Subject: [PATCH 04/13] nouveau: give vp2 decoders progressive video buffers
+Subject: [PATCH 04/11] nouveau: give vp2 decoders progressive video buffers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 VP2 only had interlaced video buffers, which the VA frontend can neither
 export nor derive images from.
@@ -332,6 +342,7 @@ fields into the progressive buffer, with a NIR fragment shader in the
 nv50 3D blitter.
 
 Tested-by: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
+Tested-by: Łukasz Wojniłowicz <lukasz.wojnilowicz@gmail.com>
 Generated-by: LLM
 ---
  .../drivers/nouveau/nv50/nv50_context.h       |   2 +
@@ -777,387 +788,14 @@ index 1e1506e75d8f..1cd49ca89395 100644
 GitLab
 
 
-From 35280fad713eda1282f78a6cfdf0d6194bd3e238 Mon Sep 17 00:00:00 2001
-From: Francesco Stimola
- <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
-Date: Wed, 25 Nov 2026 12:10:48 +0100
-Subject: [PATCH 05/13] frontends/va: drop interlaced surfaces
-
-Every driver now gives progressive video buffers, so the frontend no
-longer asks for interlaced surfaces, and the code that refused to export
-or derive them, or copied them field by field, can go.
-
-Tested-by: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
-Generated-by: LLM
----
- src/gallium/frontends/va/image.c    | 53 +++++++++++------------------
- src/gallium/frontends/va/postproc.c |  5 ++-
- src/gallium/frontends/va/surface.c  | 20 +----------
- 3 files changed, 23 insertions(+), 55 deletions(-)
-
-diff --git a/src/gallium/frontends/va/image.c b/src/gallium/frontends/va/image.c
-index 509567625251..0d79668bf47a 100644
---- a/src/gallium/frontends/va/image.c
-+++ b/src/gallium/frontends/va/image.c
-@@ -87,7 +87,7 @@ vlVaVideoSurfaceSize(vlVaSurface *p_surf, int component,
- 
-    vl_video_buffer_adjust_size(width, height, component,
-                                pipe_format_to_chroma_format(p_surf->templat.buffer_format),
--                               p_surf->templat.interlaced);
-+                               false);
- }
- 
- VAStatus
-@@ -300,11 +300,6 @@ vlVaDeriveImage(VADriverContextP ctx, VASurfaceID surface, VAImage *image)
-       goto exit_on_error;
-    }
- 
--   if (surf->buffer->interlaced) {
--      status = VA_STATUS_ERROR_OPERATION_FAILED;
--      goto exit_on_error;
--   }
--
-    if (util_format_get_num_planes(surf->buffer->buffer_format) >= 2 &&
-        (!screen->get_video_param(screen, PIPE_VIDEO_PROFILE_UNKNOWN,
-                                          PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
-@@ -450,7 +445,7 @@ vlVaGetImage(VADriverContextP ctx, VASurfaceID surface, int x, int y,
-    struct pipe_resource *view_resources[VL_NUM_COMPONENTS];
-    enum pipe_format format;
-    uint8_t *data[3];
--   unsigned pitches[3], i, j;
-+   unsigned pitches[3], i;
- 
-    if (!ctx)
-       return VA_STATUS_ERROR_INVALID_CONTEXT;
-@@ -566,27 +561,23 @@ vlVaGetImage(VADriverContextP ctx, VASurfaceID surface, int x, int y,
-       if (!view_resources[i]) continue;
-       vl_video_buffer_adjust_size(&box_w, &box_h, i,
-                                   pipe_format_to_chroma_format(surf->templat.buffer_format),
--                                  surf->templat.interlaced);
-+                                  false);
-       vl_video_buffer_adjust_size(&box_x, &box_y, i,
-                                   pipe_format_to_chroma_format(surf->templat.buffer_format),
--                                  surf->templat.interlaced);
--      for (j = 0; j < view_resources[i]->array_size; ++j) {
--         struct pipe_box box;
--         u_box_3d(box_x, box_y, j, box_w, box_h, 1, &box);
--         struct pipe_transfer *transfer;
--         uint8_t *map;
--         map = drv->pipe->texture_map(drv->pipe, view_resources[i], 0,
--                  PIPE_MAP_READ, &box, &transfer);
--         if (!map) {
--            mtx_unlock(&drv->mutex);
--            return VA_STATUS_ERROR_OPERATION_FAILED;
--         }
--         util_copy_rect((uint8_t*)(data[i] + pitches[i] * j),
--            view_resources[i]->format,
--            pitches[i] * view_resources[i]->array_size, 0, 0,
--            box.width, box.height, map, transfer->stride, 0, 0);
--         pipe_texture_unmap(drv->pipe, transfer);
-+                                  false);
-+      struct pipe_box box;
-+      u_box_2d(box_x, box_y, box_w, box_h, &box);
-+      struct pipe_transfer *transfer;
-+      uint8_t *map;
-+      map = drv->pipe->texture_map(drv->pipe, view_resources[i], 0,
-+               PIPE_MAP_READ, &box, &transfer);
-+      if (!map) {
-+         mtx_unlock(&drv->mutex);
-+         return VA_STATUS_ERROR_OPERATION_FAILED;
-       }
-+      util_copy_rect(data[i], view_resources[i]->format, pitches[i], 0, 0,
-+         box.width, box.height, map, transfer->stride, 0, 0);
-+      pipe_texture_unmap(drv->pipe, transfer);
-    }
-    if (tmp_surf)
-       vlVaDestroySurface(drv, tmp_surf);
-@@ -631,14 +622,10 @@ vlVaUploadImage(vlVaDriver *drv, vlVaSurface *surf, vlVaBuffer *buf, VAImage *im
-       tex = view_resources[i];
- 
-       vlVaVideoSurfaceSize(surf, i, &width, &height);
--      for (unsigned j = 0; j < tex->array_size; ++j) {
--         struct pipe_box dst_box;
--         u_box_3d(0, 0, j, width, height, 1, &dst_box);
--         drv->pipe->texture_subdata(drv->pipe, tex, 0,
--                                    PIPE_MAP_WRITE, &dst_box,
--                                    data[i] + pitches[i] * j,
--                                    pitches[i] * view_resources[i]->array_size, 0);
--      }
-+      struct pipe_box dst_box;
-+      u_box_2d(0, 0, width, height, &dst_box);
-+      drv->pipe->texture_subdata(drv->pipe, tex, 0, PIPE_MAP_WRITE, &dst_box,
-+                                 data[i], pitches[i], 0);
-    }
- 
-    if (transfer)
-diff --git a/src/gallium/frontends/va/postproc.c b/src/gallium/frontends/va/postproc.c
-index 09cb85b86b74..a372fb09b44e 100644
---- a/src/gallium/frontends/va/postproc.c
-+++ b/src/gallium/frontends/va/postproc.c
-@@ -444,8 +444,7 @@ vlVaApplyDeint(vlVaDriver *drv, vlVaContext *context,
-       return current;
- 
-    if (context->deint && (context->deint->video_width != current->width ||
--       context->deint->video_height != current->height ||
--       context->deint->interleaved != !current->interlaced)) {
-+       context->deint->video_height != current->height)) {
-       vl_deint_filter_cleanup(context->deint);
-       FREE(context->deint);
-       context->deint = NULL;
-@@ -454,7 +453,7 @@ vlVaApplyDeint(vlVaDriver *drv, vlVaContext *context,
-    if (!context->deint) {
-       context->deint = MALLOC(sizeof(struct vl_deint_filter));
-       if (!vl_deint_filter_init(context->deint, drv->pipe, current->width,
--                                current->height, false, false, !current->interlaced)) {
-+                                current->height, false, false, true)) {
-          FREE(context->deint);
-          context->deint = NULL;
-          return current;
-diff --git a/src/gallium/frontends/va/surface.c b/src/gallium/frontends/va/surface.c
-index 34a3fc821e62..63cba36da9e7 100644
---- a/src/gallium/frontends/va/surface.c
-+++ b/src/gallium/frontends/va/surface.c
-@@ -754,7 +754,7 @@ vlVaHandleSurfaceAllocate(vlVaDriver *drv, vlVaSurface *surface,
-          if (!surfaces[i].texture)
-             continue;
- 
--         if (i > !!surface->buffer->interlaced)
-+         if (i > 0)
-             c.f[0] = c.f[1] = c.f[2] = c.f[3] = 0.5f;
- 
-          unsigned width, height;
-@@ -975,19 +975,6 @@ vlVaCreateSurfaces2(VADriverContextP ctx, unsigned int format,
-       assert(0);
-    }
- 
--   if (!modifiers)
--      templat.interlaced =
--         !pscreen->get_video_param(pscreen, PIPE_VIDEO_PROFILE_UNKNOWN,
--                                   PIPE_VIDEO_ENTRYPOINT_BITSTREAM,
--                                   PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE);
--
--#ifndef _WIN32
--   if (expected_fourcc != VA_FOURCC_NV12 || memory_attribute || prime_desc)
--#else
--   if (expected_fourcc != VA_FOURCC_NV12 || memory_attribute)
--#endif
--     templat.interlaced = false;
--
-    templat.buffer_format = VaFourccToPipeFormat(expected_fourcc);
-    templat.width = width;
-    templat.height = height;
-@@ -1166,11 +1153,6 @@ vlVaExportSurfaceHandle(VADriverContextP ctx,
-       return VA_STATUS_ERROR_INVALID_SURFACE;
-    }
- 
--   if (surf->buffer->interlaced) {
--      mtx_unlock(&drv->mutex);
--      return VA_STATUS_ERROR_INVALID_SURFACE;
--   }
--
-    surfaces = surf->buffer->get_surfaces(surf->buffer);
- 
-    usage = 0;
--- 
-GitLab
-
-
-From 70a475de5791cc2b7e763332cacb8e73e7d605ff Mon Sep 17 00:00:00 2001
-From: Francesco Stimola
- <1268108-francesco-stimola@users.noreply.gitlab.freedesktop.org>
-Date: Wed, 25 Nov 2026 12:12:14 +0100
-Subject: [PATCH 06/13] gallium: remove PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE
-
-Nothing queries it since the VA frontend stopped asking for interlaced
-surfaces, and every driver returned true except nouveau, which now
-gives progressive buffers too.
-
-Generated-by: LLM
----
- src/gallium/drivers/d3d12/d3d12_video_screen.cpp | 7 -------
- src/gallium/drivers/nouveau/nouveau_video.c      | 2 --
- src/gallium/drivers/nouveau/nouveau_vp3_video.c  | 2 --
- src/gallium/drivers/nouveau/nv50/nv84_video.c    | 2 --
- src/gallium/drivers/r600/radeon_video.c          | 4 ----
- src/gallium/drivers/radeonsi/mm/si_mm_screen.c   | 1 -
- src/gallium/drivers/virgl/virgl_screen.c         | 4 +---
- src/gallium/drivers/zink/zink_screen.c           | 7 -------
- src/gallium/include/pipe/p_video_enums.h         | 1 -
- 9 files changed, 1 insertion(+), 29 deletions(-)
-
-diff --git a/src/gallium/drivers/d3d12/d3d12_video_screen.cpp b/src/gallium/drivers/d3d12/d3d12_video_screen.cpp
-index 6f18fb1cf53c..f3b8cf3a773e 100644
---- a/src/gallium/drivers/d3d12/d3d12_video_screen.cpp
-+++ b/src/gallium/drivers/d3d12/d3d12_video_screen.cpp
-@@ -2399,8 +2399,6 @@ d3d12_screen_get_video_param_decode(struct pipe_screen *pscreen,
-          }
-          return 0;
-       } break;
--      case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
--         return true;
-       case PIPE_VIDEO_CAP_SUPPORTS_CONTIGUOUS_PLANES_MAP:
-          return true;
-       default:
-@@ -2423,7 +2421,6 @@ d3d12_screen_get_video_param_postproc(struct pipe_screen *pscreen,
-       case PIPE_VIDEO_CAP_MIN_WIDTH:
-       case PIPE_VIDEO_CAP_MIN_HEIGHT:
-       case PIPE_VIDEO_CAP_SUPPORTED:
--      case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
-       case PIPE_VIDEO_CAP_SUPPORTS_CONTIGUOUS_PLANES_MAP:
-       case PIPE_VIDEO_CAP_VPP_MAX_INPUT_WIDTH:
-       case PIPE_VIDEO_CAP_VPP_MAX_INPUT_HEIGHT:
-@@ -2473,8 +2470,6 @@ d3d12_screen_get_video_param_postproc(struct pipe_screen *pscreen,
-                return maxSupportedInput.Height;
-             } else if (param == PIPE_VIDEO_CAP_SUPPORTS_CONTIGUOUS_PLANES_MAP) {
-                return true;
--            } else if (param == PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE) {
--               return true;
-             } else if (param == PIPE_VIDEO_CAP_VPP_MAX_INPUT_WIDTH) {
-                return supportCaps.ScaleSupport.OutputSizeRange.MaxWidth;
-             } else if (param == PIPE_VIDEO_CAP_VPP_MAX_INPUT_HEIGHT) {
-@@ -2785,8 +2780,6 @@ d3d12_screen_get_video_param_encode(struct pipe_screen *pscreen,
-          }
-          return 0;
-       } break;
--      case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
--         return true;
-       case PIPE_VIDEO_CAP_SUPPORTS_CONTIGUOUS_PLANES_MAP:
-          return true;
-       case PIPE_VIDEO_CAP_ENC_RATE_CONTROL_QVBR:
-diff --git a/src/gallium/drivers/nouveau/nouveau_video.c b/src/gallium/drivers/nouveau/nouveau_video.c
-index e78d9c1c0f52..bff1ce665859 100644
---- a/src/gallium/drivers/nouveau/nouveau_video.c
-+++ b/src/gallium/drivers/nouveau/nouveau_video.c
-@@ -835,8 +835,6 @@ nouveau_screen_get_video_param(struct pipe_screen *pscreen,
-    case PIPE_VIDEO_CAP_MAX_WIDTH:
-    case PIPE_VIDEO_CAP_MAX_HEIGHT:
-       return vl_video_buffer_max_size(pscreen);
--   case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
--      return true;
-    default:
-       debug_printf("unknown video param: %d\n", param);
-       return 0;
-diff --git a/src/gallium/drivers/nouveau/nouveau_vp3_video.c b/src/gallium/drivers/nouveau/nouveau_vp3_video.c
-index 6b242ed41ce0..0078b6e83568 100644
---- a/src/gallium/drivers/nouveau/nouveau_vp3_video.c
-+++ b/src/gallium/drivers/nouveau/nouveau_vp3_video.c
-@@ -494,8 +494,6 @@ nouveau_vp3_screen_get_video_param(struct pipe_screen *pscreen,
-          debug_printf("unknown video codec: %d\n", codec);
-          return 0;
-       }
--   case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
--      return true;
-    case PIPE_VIDEO_CAP_MAX_MACROBLOCKS:
-       switch (codec) {
-       case PIPE_VIDEO_FORMAT_MPEG12:
-diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video.c b/src/gallium/drivers/nouveau/nv50/nv84_video.c
-index 80643a7d99bf..6274dd95f50e 100644
---- a/src/gallium/drivers/nouveau/nv50/nv84_video.c
-+++ b/src/gallium/drivers/nouveau/nv50/nv84_video.c
-@@ -869,8 +869,6 @@ nv84_screen_get_video_param(struct pipe_screen *pscreen,
-    case PIPE_VIDEO_CAP_MAX_WIDTH:
-    case PIPE_VIDEO_CAP_MAX_HEIGHT:
-       return 2048;
--   case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
--      return true;
-    case PIPE_VIDEO_CAP_MAX_MACROBLOCKS:
-       return 8192; /* vc-1 actually has 8190, but this is not supported */
-    default:
-diff --git a/src/gallium/drivers/r600/radeon_video.c b/src/gallium/drivers/r600/radeon_video.c
-index 1708af24417a..662e15e2be5f 100644
---- a/src/gallium/drivers/r600/radeon_video.c
-+++ b/src/gallium/drivers/r600/radeon_video.c
-@@ -208,8 +208,6 @@ int rvid_get_video_param(struct pipe_screen *screen,
- 			return 2048;
- 		case PIPE_VIDEO_CAP_MAX_HEIGHT:
- 			return 1152;
--		case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
--			return true;
- 		default:
- 			return 0;
- 		}
-@@ -237,8 +235,6 @@ int rvid_get_video_param(struct pipe_screen *screen,
- 		return 2048;
- 	case PIPE_VIDEO_CAP_MAX_HEIGHT:
- 		return 1152;
--	case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
--		return true;
- 	default:
- 		return 0;
- 	}
-diff --git a/src/gallium/drivers/radeonsi/mm/si_mm_screen.c b/src/gallium/drivers/radeonsi/mm/si_mm_screen.c
-index 4aa6be7d6979..b5c1fb1a9fa5 100644
---- a/src/gallium/drivers/radeonsi/mm/si_mm_screen.c
-+++ b/src/gallium/drivers/radeonsi/mm/si_mm_screen.c
-@@ -82,7 +82,6 @@ static int si_video_get_param(struct pipe_screen *screen, enum pipe_video_profil
-    enum ac_video_codec codec = si_pipe_video_profile_to_codec(profile);
- 
-    switch (param) {
--   case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
-    case PIPE_VIDEO_CAP_SUPPORTS_CONTIGUOUS_PLANES_MAP:
-       return 1;
- 
-diff --git a/src/gallium/drivers/virgl/virgl_screen.c b/src/gallium/drivers/virgl/virgl_screen.c
-index 2515347983e8..c437a28006b0 100644
---- a/src/gallium/drivers/virgl/virgl_screen.c
-+++ b/src/gallium/drivers/virgl/virgl_screen.c
-@@ -135,7 +135,7 @@ virgl_get_video_param(struct pipe_screen *screen,
-     *      pipe->screen,
-     *      PIPE_VIDEO_PROFILE_UNKNOWN,
-     *      PIPE_VIDEO_ENTRYPOINT_UNKNOWN,
--    *      PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE
-+    *      PIPE_VIDEO_CAP_SKIP_CLEAR_SURFACE
-     *   );
-     * All parameters need to check the vcaps.
-     */
-@@ -146,8 +146,6 @@ virgl_get_video_param(struct pipe_screen *screen,
-          return vcaps ? vcaps->max_width : 0;
-       case PIPE_VIDEO_CAP_MAX_HEIGHT:
-          return vcaps ? vcaps->max_height : 0;
--      case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
--         return vcaps ? vcaps->supports_progressive : true;
-       case PIPE_VIDEO_CAP_MAX_MACROBLOCKS:
-          return vcaps ? vcaps->max_macroblocks : 0;
-       case PIPE_VIDEO_CAP_MAX_TEMPORAL_LAYERS:
-diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
-index a58378be2fbd..d559bb0ce61b 100644
---- a/src/gallium/drivers/zink/zink_screen.c
-+++ b/src/gallium/drivers/zink/zink_screen.c
-@@ -3077,13 +3077,6 @@ zink_get_video_param(struct pipe_screen *screen,
-       break;
-    }
- 
--   switch (param) {
--   case PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE:
--      return true;
--   default:
--      break;
--   }
--
-    if (!is_supported)
-       return 0;
- 
-diff --git a/src/gallium/include/pipe/p_video_enums.h b/src/gallium/include/pipe/p_video_enums.h
-index 89449d9db881..3630a3b2efdb 100644
---- a/src/gallium/include/pipe/p_video_enums.h
-+++ b/src/gallium/include/pipe/p_video_enums.h
-@@ -85,7 +85,6 @@ enum pipe_video_cap
-    PIPE_VIDEO_CAP_SUPPORTED = 0,
-    PIPE_VIDEO_CAP_MAX_WIDTH = 2,
-    PIPE_VIDEO_CAP_MAX_HEIGHT = 3,
--   PIPE_VIDEO_CAP_SUPPORTS_PROGRESSIVE = 6,
-    PIPE_VIDEO_CAP_MAX_MACROBLOCKS = 10,
-    PIPE_VIDEO_CAP_MAX_TEMPORAL_LAYERS = 11,
-    PIPE_VIDEO_CAP_SKIP_CLEAR_SURFACE = 12,
--- 
-GitLab
-
-
-From e07b0bd20b73489dd5f630ed6e838537fe2a8267 Mon Sep 17 00:00:00 2001
+From 37dd73989e51953dc3c637b72b05da106e9f2d41 Mon Sep 17 00:00:00 2001
 From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
 Date: Sat, 28 Nov 2026 14:47:55 +0100
-Subject: [PATCH 07/13] nouveau: keep each vp2 H.264 reference in its place in
+Subject: [PATCH 05/11] nouveau: keep each vp2 H.264 reference in its place in
  the reference tables
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 The motion vectors PBSP stores with a picture name its references by
 their place in the BSP and VP reference tables, and temporal direct
@@ -1168,6 +806,7 @@ temporal direct came out wrong. A reference now keeps its place in both
 tables while it is one, and new ones take free places, as NVIDIA's
 driver does.
 
+Tested-by: Łukasz Wojniłowicz <lukasz.wojnilowicz@gmail.com>
 Generated-by: LLM
 ---
  src/gallium/drivers/nouveau/nv50/nv84_video.h |  2 ++
@@ -1254,11 +893,14 @@ index 1cd49ca89395..6b39d2fbd373 100644
 GitLab
 
 
-From b0658efcc2f68ee86776bdad58dd882c076c0032 Mon Sep 17 00:00:00 2001
+From eb49dc182053d04d21e2ad755f7c886a8ca24603 Mon Sep 17 00:00:00 2001
 From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
 Date: Sat, 28 Nov 2026 14:47:55 +0100
-Subject: [PATCH 08/13] nouveau: zero the vp2 decoder's ring surface before
+Subject: [PATCH 06/11] nouveau: zero the vp2 decoder's ring surface before
  clearing it
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 nv84_create_decoder zeroes parts of its H.264 macroblock and VP rings
 through an nv50_surface it fills in over a miptree made up around each
@@ -1268,13 +910,14 @@ multisample mode, so they came from whatever the stack held. Zero the
 miptree and surface before filling them in, and make the miptree a 2D
 texture, since a zeroed target is PIPE_BUFFER, which the clear rejects.
 
+Tested-by: Łukasz Wojniłowicz <lukasz.wojnilowicz@gmail.com>
 Generated-by: LLM
 ---
  src/gallium/drivers/nouveau/nv50/nv84_video.c | 3 +++
  1 file changed, 3 insertions(+)
 
 diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video.c b/src/gallium/drivers/nouveau/nv50/nv84_video.c
-index 6274dd95f50e..f0133988ddda 100644
+index 80643a7d99bf..b0c397f669ef 100644
 --- a/src/gallium/drivers/nouveau/nv50/nv84_video.c
 +++ b/src/gallium/drivers/nouveau/nv50/nv84_video.c
 @@ -493,6 +493,9 @@ nv84_create_decoder(struct pipe_context *context,
@@ -1291,24 +934,28 @@ index 6274dd95f50e..f0133988ddda 100644
 GitLab
 
 
-From 2c5f16d861838424feeb78ae05ce5db323fe31a8 Mon Sep 17 00:00:00 2001
+From 4ad952d742c95996e1eb85b0fda1f9f17239f3bb Mon Sep 17 00:00:00 2001
 From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
 Date: Sat, 28 Nov 2026 14:47:55 +0100
-Subject: [PATCH 09/13] nouveau: wait for the video engines before destroying a
+Subject: [PATCH 07/11] nouveau: wait for the video engines before destroying a
  vp2 decoder
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 nv84_decoder_destroy dropped the buffers the BSP and VP engines read,
 then their objects and channels, while the engines could still be
 decoding: the BSP then read a freed page and its channel never idled.
 Wait for the buffers the engines use before tearing the decoder down.
 
+Tested-by: Łukasz Wojniłowicz <lukasz.wojnilowicz@gmail.com>
 Generated-by: LLM
 ---
  src/gallium/drivers/nouveau/nv50/nv84_video.c | 10 ++++++++++
  1 file changed, 10 insertions(+)
 
 diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video.c b/src/gallium/drivers/nouveau/nv50/nv84_video.c
-index f0133988ddda..f95d9a27597b 100644
+index b0c397f669ef..8e6b73782aba 100644
 --- a/src/gallium/drivers/nouveau/nv50/nv84_video.c
 +++ b/src/gallium/drivers/nouveau/nv50/nv84_video.c
 @@ -258,6 +258,16 @@ static void
@@ -1332,11 +979,14 @@ index f0133988ddda..f95d9a27597b 100644
 GitLab
 
 
-From 712ac89e5df4fac441226d8bb370815097a4f0ce Mon Sep 17 00:00:00 2001
+From b17207b5d1abb21d4136938544a288da2dba7af7 Mon Sep 17 00:00:00 2001
 From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
 Date: Sat, 28 Nov 2026 14:47:55 +0100
-Subject: [PATCH 10/13] nouveau: give every vp2 picture a motion-vector slot no
+Subject: [PATCH 08/11] nouveau: give every vp2 picture a motion-vector slot no
  reference holds
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 PBSP stores each picture's motion vectors in a slot of mbring, where a
 later B picture reads them for direct prediction from its co-located
@@ -1349,6 +999,7 @@ areas. Each picture now takes its surface's slot only when no reference
 in use holds it, and a free one otherwise; the second field of a frame
 keeps the slot of the first.
 
+Tested-by: Łukasz Wojniłowicz <lukasz.wojnilowicz@gmail.com>
 Generated-by: LLM
 ---
  .../drivers/nouveau/nv50/nv84_video_bsp.c     | 23 +++++++++++--------
@@ -1409,11 +1060,14 @@ index 5467636805d3..a81f74bf3948 100644
 GitLab
 
 
-From b867936ceffff1409579a59236a4c7342f9bb9cf Mon Sep 17 00:00:00 2001
+From ff66a8f59c6c83231d85d6b3fabe3392174f7958 Mon Sep 17 00:00:00 2001
 From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
 Date: Sat, 28 Nov 2026 14:47:55 +0100
-Subject: [PATCH 11/13] nouveau: clear only the mbring the vp2 decoder
+Subject: [PATCH 09/11] nouveau: clear only the mbring the vp2 decoder
  allocated
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 nv84_create_decoder sizes the mbring by the stream's reference count, then
 clears 4760 rows of it whatever its size. With few references (3 for a 720p
@@ -1423,13 +1077,14 @@ computed instead, in 4 KiB rows: the clear stops at 8192 rows, which 256-byte
 rows pass at 1080p with four references. Rounding the last row up stays
 within the mbring's 0x2000 bytes of slack.
 
+Tested-by: Łukasz Wojniłowicz <lukasz.wojnilowicz@gmail.com>
 Generated-by: LLM
 ---
  src/gallium/drivers/nouveau/nv50/nv84_video.c | 7 ++++---
  1 file changed, 4 insertions(+), 3 deletions(-)
 
 diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video.c b/src/gallium/drivers/nouveau/nv50/nv84_video.c
-index f95d9a27597b..348e3462183b 100644
+index 8e6b73782aba..50633ed64993 100644
 --- a/src/gallium/drivers/nouveau/nv50/nv84_video.c
 +++ b/src/gallium/drivers/nouveau/nv50/nv84_video.c
 @@ -507,8 +507,9 @@ nv84_create_decoder(struct pipe_context *context,
@@ -1457,11 +1112,14 @@ index f95d9a27597b..348e3462183b 100644
 GitLab
 
 
-From 722aed712ba649047702466e544d6d54f8d1ca92 Mon Sep 17 00:00:00 2001
+From 643260863d4cb373334e9527b60f962587dec014 Mon Sep 17 00:00:00 2001
 From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
 Date: Sat, 28 Nov 2026 14:47:55 +0100
-Subject: [PATCH 12/13] nouveau: clear the whole vpring when a vp2 decoder is
+Subject: [PATCH 10/11] nouveau: clear the whole vpring when a vp2 decoder is
  created
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 nv84_create_decoder cleared one 4 KiB row at the middle of the vpring and
 one at its end, meant for the pages PBSP and PVP2 share. The kernel rounds
@@ -1471,13 +1129,14 @@ ring PBSP leaves untouched on a frame. A ring that inherits memory a
 previous decoder used then makes the first frames come out wrong: a P frame
 built on a black picture, or fields that don't match. Clear the whole ring.
 
+Tested-by: Łukasz Wojniłowicz <lukasz.wojnilowicz@gmail.com>
 Generated-by: LLM
 ---
  src/gallium/drivers/nouveau/nv50/nv84_video.c | 9 ++++-----
  1 file changed, 4 insertions(+), 5 deletions(-)
 
 diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video.c b/src/gallium/drivers/nouveau/nv50/nv84_video.c
-index 348e3462183b..2a981d18c0bd 100644
+index 50633ed64993..a39801d3a0b4 100644
 --- a/src/gallium/drivers/nouveau/nv50/nv84_video.c
 +++ b/src/gallium/drivers/nouveau/nv50/nv84_video.c
 @@ -520,15 +520,14 @@ nv84_create_decoder(struct pipe_context *context,
@@ -1504,11 +1163,14 @@ index 348e3462183b..2a981d18c0bd 100644
 GitLab
 
 
-From 0e6adfa33c7d236c7698faff863abf3e5849ae74 Mon Sep 17 00:00:00 2001
+From aa0f13db37d6acd63d22c4bd965cf395a47e258b Mon Sep 17 00:00:00 2001
 From: MrNoname3 <1271030-MrNonam3@users.noreply.gitlab.freedesktop.org>
 Date: Sat, 28 Nov 2026 22:58:04 +0100
-Subject: [PATCH 13/13] nouveau: let PBSP and PVP2 work on consecutive vp2
+Subject: [PATCH 11/11] nouveau: let PBSP and PVP2 work on consecutive vp2
  H.264 frames at once
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 The VP2 decoder ran each frame through PBSP and then PVP2 with one set of
 buffers and one semaphore, so the CPU waited for a frame to finish before
@@ -1523,6 +1185,7 @@ slot's semaphore before it refills the slot or frees the decoder. The 3D
 channel waits for PVP2's value in the slot's semaphore before it weaves
 the picture's fields.
 
+Tested-by: Łukasz Wojniłowicz <lukasz.wojnilowicz@gmail.com>
 Generated-by: LLM
 ---
  src/gallium/drivers/nouveau/nv50/nv84_video.c | 167 ++++++++++++------
@@ -1532,7 +1195,7 @@ Generated-by: LLM
  4 files changed, 194 insertions(+), 111 deletions(-)
 
 diff --git a/src/gallium/drivers/nouveau/nv50/nv84_video.c b/src/gallium/drivers/nouveau/nv50/nv84_video.c
-index 2a981d18c0bd..082e5c525a86 100644
+index a39801d3a0b4..f395a96d5f33 100644
 --- a/src/gallium/drivers/nouveau/nv50/nv84_video.c
 +++ b/src/gallium/drivers/nouveau/nv50/nv84_video.c
 @@ -30,6 +30,8 @@
