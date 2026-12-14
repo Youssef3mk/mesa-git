@@ -1636,7 +1636,7 @@ index 00000000000..b800d0531c9
 +
 +#include "nouveau_nvenc_h264.h"
 +
-+_Static_assert(NV_NVENC_DRV_MAGIC_VALUE == 0x90b70006, "GK104 NVENC magic");
++_Static_assert(NV_MSENC_DRV_MAGIC_VALUE == 0x90b70006, "GK104 NVENC magic");
 +_Static_assert(sizeof(nvenc_h264_surface_cfg_s) == 32, "surface configuration ABI");
 +_Static_assert(sizeof(nvenc_h264_drv_pic_setup_s) == 512, "picture setup ABI");
 +_Static_assert(sizeof(nvenc_h264_slice_control_s) == 128, "slice setup ABI");
@@ -1692,7 +1692,7 @@ index 00000000000..b800d0531c9
 +
 +   memset(config, 0, sizeof(*config));
 +   nvenc_h264_drv_pic_setup_s *picture = &config->picture;
-+   picture->magic = NV_NVENC_DRV_MAGIC_VALUE;
++   picture->magic = NV_MSENC_DRV_MAGIC_VALUE;
 +   nvenc_h264_surface_cfg_s surface = {
 +      .frame_width_minus1 = width - 1,
 +      .frame_height_minus1 = height - 1,
@@ -1848,7 +1848,7 @@ index 00000000000..b800d0531c9
 +   const nvenc_h264_pps_data_s *pps = &picture->pps_data;
 +   unsigned width = picture->input_cfg.frame_width_minus1 + 1;
 +   unsigned height = picture->input_cfg.frame_height_minus1 + 1;
-+   if (picture->magic != NV_NVENC_DRV_MAGIC_VALUE ||
++   if (picture->magic != NV_MSENC_DRV_MAGIC_VALUE ||
 +       width < 128 || width > 1920 || height < 96 || height > 1088 ||
 +       (width & 15) || (height & 15) || sps->profile_idc != 66 || sps->level_idc != 40 ||
 +       sps->chroma_format_idc != 1 || sps->pic_order_cnt_type != 2 ||
