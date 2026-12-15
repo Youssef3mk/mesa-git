@@ -1,0 +1,19 @@
+--- a/src/gallium/winsys/nouveau/drm/nouveau.c
++++ b/src/gallium/winsys/nouveau/drm/nouveau.c
+@@ -407,6 +407,7 @@
+    int ret = drmCommandWrite(drm->fd, DRM_NOUVEAU_NVIF, &args, sizeof(args));
+    if (ret)
+       goto done;
++   nvdev->base.object.oclass = NV_DEVICE;
+ 
+    struct nv_device_info_v0 info;
+    ret = nouveau_device_info(dev, &info);
+@@ -500,6 +501,8 @@
+    if (!nvdev)
+       return;
+ 
++   if (nvdev->base.object.oclass)
++      nouveau_object_subchan_del(&nvdev->base.object);
+    simple_mtx_destroy(&nvdev->lock);
+    free(nvdev);
+    *pdev = NULL;

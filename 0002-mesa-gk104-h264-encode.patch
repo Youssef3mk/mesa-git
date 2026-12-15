@@ -48,7 +48,7 @@
      dep_libdrm,
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc.c
-@@ -0,0 +1,675 @@
+@@ -0,0 +1,674 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
@@ -86,12 +86,11 @@
 +   struct pipe_video_codec base;
 +   struct nvenc_backend *backend;
 +   unsigned backend_width, backend_height;
-+   unsigned backend_rate_num, backend_rate_den;
 +   enum nvenc_profile backend_profile;
 +   unsigned qp;
 +   struct nvenc_rc rc;
 +   enum pipe_h2645_enc_rate_control_method rc_method;
-+   unsigned rc_target, rc_peak, rc_min_qp, rc_max_qp;
++   unsigned rc_target, rc_peak, rc_min_qp, rc_max_qp, rc_rate_num, rc_rate_den;
 +   enum nvenc_picture_type picture_type;
 +   struct nvenc_frame_params params;
 +   uint8_t *pending_hdr;
@@ -259,6 +258,8 @@
 +      } else if (rate->rate_ctrl_method != codec->rc_method ||
 +                 rate->target_bitrate != codec->rc_target ||
 +                 rate->peak_bitrate != codec->rc_peak ||
++                 rate->frame_rate_num != codec->rc_rate_num ||
++                 rate->frame_rate_den != codec->rc_rate_den ||
 +                 min_qp != codec->rc_min_qp || max_qp != codec->rc_max_qp) {
 +         nvenc_rc_init(&codec->rc,
 +                       rate->rate_ctrl_method ==
@@ -272,6 +273,8 @@
 +         codec->rc_method = rate->rate_ctrl_method;
 +         codec->rc_target = rate->target_bitrate;
 +         codec->rc_peak = rate->peak_bitrate;
++         codec->rc_rate_num = rate->frame_rate_num;
++         codec->rc_rate_den = rate->frame_rate_den;
 +         codec->rc_min_qp = min_qp;
 +         codec->rc_max_qp = max_qp;
 +      }
@@ -372,8 +375,6 @@
 +   const bool backend_config_changed =
 +      codec->backend &&
 +      (width != codec->backend_width || height != codec->backend_height ||
-+       rate_num != codec->backend_rate_num ||
-+       rate_den != codec->backend_rate_den ||
 +       backend_profile(base->profile) != codec->backend_profile);
 +   if (!codec->error && backend_config_changed) {
 +      codec->error = -ENOTSUP;
@@ -389,8 +390,6 @@
 +      } else {
 +         codec->backend_width = width;
 +         codec->backend_height = height;
-+         codec->backend_rate_num = rate_num;
-+         codec->backend_rate_den = rate_den;
 +         codec->backend_profile = backend_profile(base->profile);
 +      }
 +   }
