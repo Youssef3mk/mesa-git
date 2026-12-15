@@ -1,31 +1,22 @@
-From: Copilot <223556219+Copilot@users.noreply.github.com>
-Subject: [PATCH] nouveau: add GK104 H.264 NVENC Gallium and VA-API support
-
-Adds a GK104-only H.264 encoder path. Keep this adaptation local; the
-reference-derived source carries its private-use notice.
-
----
-diff --git a/meson.options b/meson.options
-index be9c998dc2d..b015b056194 100644
 --- a/meson.options
 +++ b/meson.options
-@@ -81,4 +81,11 @@
+@@ -80,6 +80,13 @@
+ )
  
-+option(
+ option(
 +  'nouveau-nvenc',
 +  type : 'boolean',
 +  value : false,
 +  description : 'Build the GK104 NVENC H.264 encoder (local use only).'
 +)
 +
- option(
++option(
    'gallium-drivers',
    type : 'array',
-diff --git a/src/gallium/drivers/nouveau/meson.build b/src/gallium/drivers/nouveau/meson.build
-index 31daac54197..7e490f35903 100644
+   value : ['auto'],
 --- a/src/gallium/drivers/nouveau/meson.build
 +++ b/src/gallium/drivers/nouveau/meson.build
-@@ -162,13 +162,29 @@ files_libnouveau = files(
+@@ -162,13 +162,29 @@
    'nvc0/nve4_p2mf.xml.h',
  )
  
@@ -46,8 +37,7 @@ index 31daac54197..7e490f35903 100644
    'nouveau',
    [files_libnouveau, sha1_h],
    include_directories : [
--    inc_src, inc_include, inc_gallium, inc_gallium_aux,
-+    inc_src, inc_include, inc_gallium, inc_gallium_aux,
+     inc_src, inc_include, inc_gallium, inc_gallium_aux,
 +    include_directories('../../../nouveau/drm'),
 +    include_directories('../../../nouveau/headers/nvidia/video'),
    ],
@@ -56,12 +46,9 @@ index 31daac54197..7e490f35903 100644
    link_with : [libnouveauwinsys],
    dependencies : [
      dep_libdrm,
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc.c b/src/gallium/drivers/nouveau/nouveau_nvenc.c
-new file mode 100644
-index 00000000000..7933470b8f2
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc.c
-@@ -0,0 +1,575 @@
+@@ -0,0 +1,593 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
@@ -232,7 +219,7 @@ index 00000000000..7933470b8f2
 +       (desc->num_ref_idx_l0_active_minus1 ||
 +        desc->slice.num_ref_idx_l0_active_minus1 ||
 +        desc->slice.ref_pic_list_modification_flag_l0 ||
-+        desc->not_referenced || desc->is_ltr))
++        desc->is_ltr))
 +      codec->error = -ENOTSUP;
 +   if (desc->dpb_curr_pic >= desc->dpb_size ||
 +       desc->dpb_curr_pic >= PIPE_H264_MAX_DPB_SIZE) {
@@ -289,17 +276,27 @@ index 00000000000..7933470b8f2
 +
 +   unsigned width = base->width, height = base->height;
 +   if (desc->seq.enc_frame_cropping_flag) {
++      const unsigned seq_w = desc->seq.pic_width_in_mbs_minus1
++                                ? (desc->seq.pic_width_in_mbs_minus1 + 1u) * 16u
++                                : align(base->width, 16);
++      const unsigned seq_h = desc->seq.pic_height_in_map_units_minus1
++                                ? (desc->seq.pic_height_in_map_units_minus1 + 1u) * 16u
++                                : align(base->height, 16);
 +      const uint64_t crop_width =
 +         2ull * (desc->seq.enc_frame_crop_left_offset +
 +                 desc->seq.enc_frame_crop_right_offset);
 +      const uint64_t crop_height =
 +         2ull * (desc->seq.enc_frame_crop_top_offset +
 +                 desc->seq.enc_frame_crop_bottom_offset);
-+      if (crop_width >= width || crop_height >= height) {
++      if (crop_width >= seq_w || crop_height >= seq_h) {
 +         codec->error = -EINVAL;
 +      } else {
-+         width -= (unsigned)crop_width;
-+         height -= (unsigned)crop_height;
++         width = seq_w - (unsigned)crop_width;
++         height = seq_h - (unsigned)crop_height;
++         if (width > base->width)
++            width = base->width;
++         if (height > base->height)
++            height = base->height;
 +      }
 +   }
 +
@@ -347,23 +344,30 @@ index 00000000000..7933470b8f2
 +
 +   const struct nv50_miptree *luma = nv50_miptree(resources[0]);
 +   const struct nv50_miptree *chroma = nv50_miptree(resources[1]);
++   const unsigned coded_width = align(codec->backend_width, 16);
 +   const unsigned coded_height = align(codec->backend_height, 16);
-+   const unsigned pitch = nvenc_backend_pitch(codec->backend);
++   const uint32_t tile_mode = luma->level[0].tile_mode;
++   const unsigned pitch = luma->level[0].pitch;
 +
 +   if (!luma->base.bo || luma->base.bo != chroma->base.bo ||
 +       luma->base.domain != NOUVEAU_BO_VRAM ||
-+       luma->level[0].tile_mode != 0x10 ||
-+       chroma->level[0].tile_mode != 0x10 || luma->level[0].pitch != pitch ||
++       (tile_mode & ~0x30u) != 0u ||
++       chroma->level[0].tile_mode != tile_mode ||
++       pitch < coded_width || (pitch & 63u) ||
 +       chroma->level[0].pitch != pitch)
 +      return false;
 +
++   const unsigned block_height = tile_mode >> 4;
++   const unsigned gob_rows = 8u << block_height;
 +   const uint64_t luma_offset = luma->base.offset + luma->level[0].offset;
 +   const uint64_t chroma_offset =
 +      chroma->base.offset + chroma->level[0].offset;
++   const uint64_t min_luma_bytes =
++      (uint64_t)pitch * align(coded_height, gob_rows);
 +   const uint64_t chroma_bytes =
-+      (uint64_t)pitch * align(coded_height / 2, 16);
++      (uint64_t)pitch * align(coded_height / 2u, gob_rows);
 +   if ((luma->base.bo->offset | luma_offset | chroma_offset) & 0xff ||
-+       chroma_offset < luma_offset + (uint64_t)pitch * coded_height ||
++       chroma_offset < luma_offset + min_luma_bytes ||
 +       chroma_offset + chroma_bytes > luma->base.bo->size)
 +      return false;
 +
@@ -372,6 +376,7 @@ index 00000000000..7933470b8f2
 +   surface->luma_offset = luma_offset;
 +   surface->chroma_offset = chroma_offset;
 +   surface->pitch = pitch;
++   surface->block_height = block_height;
 +   return true;
 +}
 +
@@ -637,9 +642,6 @@ index 00000000000..7933470b8f2
 +}
 +
 +#endif
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc.h b/src/gallium/drivers/nouveau/nouveau_nvenc.h
-new file mode 100644
-index 00000000000..df5621a592c
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc.h
 @@ -0,0 +1,13 @@
@@ -656,12 +658,9 @@ index 00000000000..df5621a592c
 +struct pipe_video_codec *
 +nouveau_nvenc_create(struct pipe_context *, const struct pipe_video_codec *);
 +#endif
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
-new file mode 100644
-index 00000000000..c43fc827e91
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,816 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
@@ -688,33 +687,31 @@ index 00000000000..c43fc827e91
 +#include "drm-uapi/nouveau_drm.h"
 +#include "nvif/ioctl.h"
 +#include "nvif/class.h"
-+#include "clc7b7.h"
 +#include "util/log.h"
 +#include "util/macros.h"
 +#include "util/u_debug.h"
 +
 +#include "nouveau_nvenc_backend.h"
 +#include "nouveau_nvenc_h264.h"
++#include "nouveau_nvenc_tables.h"
 +
 +#define NVENC_SLOTS 4
 +#define NVENC_TIMEOUT_NS 5000000000ull
++#define NVENC_DEFAULT_HIST_SIZE (0xc0000u)
 +
 +enum slot_buffer {
 +   SLOT_PUSH,
 +   SLOT_FENCE,
 +   SLOT_CONFIG,
-+   SLOT_INPUT_Y,
-+   SLOT_INPUT_UV,
++   SLOT_INPUT,
 +   SLOT_STATUS,
 +   SLOT_BITSTREAM,
 +   SLOT_BUFFERS
 +};
 +
 +enum shared_buffer {
-+   SHARED_RECON0_Y,
-+   SHARED_RECON0_UV,
-+   SHARED_RECON1_Y,
-+   SHARED_RECON1_UV,
++   SHARED_RECON0,
++   SHARED_RECON1,
 +   SHARED_HISTORY,
 +   SHARED_COLOC0,
 +   SHARED_COLOC1,
@@ -731,7 +728,6 @@ index 00000000000..c43fc827e91
 +struct slot {
 +   struct buffer buffers[SLOT_BUFFERS];
 +   struct nouveau_nvenc_h264_config config;
-+   unsigned config_qp;
 +   unsigned qp;
 +   unsigned generation;
 +   uint32_t seq;
@@ -747,7 +743,7 @@ index 00000000000..c43fc827e91
 +   uint32_t object_handle;
 +   struct buffer shared[SHARED_BUFFERS];
 +   struct slot slots[NVENC_SLOTS];
-+   unsigned width, height, coded_width, coded_height, pitch, level;
++   unsigned width, height, coded_width, coded_height, pitch, level, init_qp;
 +   enum nvenc_profile profile;
 +   unsigned sequence, frame_num, generation, frames, last_recon;
 +   bool allocated, poisoned, has_reference;
@@ -759,7 +755,7 @@ index 00000000000..c43fc827e91
 +static uint32_t
 +slot_domain(unsigned index)
 +{
-+   return index == SLOT_INPUT_Y || index == SLOT_INPUT_UV
++   return index == SLOT_INPUT
 +             ? NOUVEAU_GEM_DOMAIN_VRAM
 +             : NOUVEAU_GEM_DOMAIN_GART;
 +}
@@ -767,21 +763,15 @@ index 00000000000..c43fc827e91
 +static uint32_t
 +shared_domain(unsigned index)
 +{
-+   return index <= SHARED_RECON1_UV
++   return index <= SHARED_RECON1
 +             ? NOUVEAU_GEM_DOMAIN_VRAM
 +             : NOUVEAU_GEM_DOMAIN_GART;
 +}
 +
 +static unsigned
-+recon_y(unsigned index)
++recon_buf(unsigned index)
 +{
-+   return index ? SHARED_RECON1_Y : SHARED_RECON0_Y;
-+}
-+
-+static unsigned
-+recon_uv(unsigned index)
-+{
-+   return index ? SHARED_RECON1_UV : SHARED_RECON0_UV;
++   return index ? SHARED_RECON1 : SHARED_RECON0;
 +}
 +
 +static unsigned
@@ -859,18 +849,34 @@ index 00000000000..c43fc827e91
 +static void
 +method(uint32_t **cursor, uint32_t address, uint32_t value)
 +{
-+   *(*cursor)++ = 0x20010000 | (4u << 13) | (address >> 2);
++   *(*cursor)++ = 0x20010000u | (4u << 13) | (address >> 2);
 +   *(*cursor)++ = value;
 +}
 +
 +static inline uint64_t
 +gob_offset(unsigned x, unsigned y, unsigned pitch, unsigned height)
 +{
-+   return ((uint64_t)(y / (8 * height)) * (pitch / 64) * height +
-+           (x / 64) * height + (y / 8) % height) *
-+             512 +
-+          (x % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x % 32 / 16) * 64 +
-+          (y % 4) * 16 + x % 16;
++   return ((uint64_t)(y / (8u * height)) * (pitch / 64u) * height +
++           (x / 64u) * height + (y / 8u) % height) *
++             512u +
++          (x % 64u / 32u) * 256u + (y % 8u / 4u) * 128u +
++          (x % 32u / 16u) * 64u + (y % 4u) * 16u + x % 16u;
++}
++
++static void
++apply_profile_fields(const struct nvenc_backend *s,
++                     struct nouveau_nvenc_h264_config *config)
++{
++   config->picture.sps_data.profile_idc = nvenc_profile_idc(s->profile);
++   config->picture.sps_data.level_idc = s->level;
++   config->picture.sps_data.log2_max_frame_num_minus4 = 4;
++   config->picture.pps_data.entropy_coding_mode_flag =
++      s->profile != NVENC_PROFILE_BASELINE;
++   config->picture.pps_data.transform_8x8_mode_flag =
++      s->profile == NVENC_PROFILE_HIGH;
++   config->picture.pps_data.pic_init_qp_minus26 = (int)s->init_qp - 26;
++   if (s->profile == NVENC_PROFILE_HIGH)
++      config->md_words[0x04 / 4] |= 0x0003fe00u;
 +}
 +
 +static int
@@ -882,49 +888,48 @@ index 00000000000..c43fc827e91
 +      mesa_loge("NVENC config generation failed: %d", ret);
 +      return ret;
 +   }
-+   nvenc_h264_surface_cfg_s *input = &slot->config.picture.input_cfg;
-+   input->sfc_pitch = s->pitch;
-+   input->sfc_pitch_chroma = s->pitch;
-+   input->tiled_16x16 = 0;
-+   input->block_height = 2;
-+   nvenc_h264_surface_cfg_s *references[] = {
-+      &slot->config.picture.refpic_cfg,
-+      &slot->config.picture.outputpic_cfg,
-+   };
-+   for (unsigned i = 0; i < ARRAY_SIZE(references); i++) {
-+      references[i]->sfc_pitch = s->pitch;
-+      references[i]->sfc_pitch_chroma = s->pitch;
-+      references[i]->tiled_16x16 = 1;
-+      references[i]->block_height = 0;
-+   }
-+   slot->config.picture.sps_data.profile_idc = nvenc_profile_idc(s->profile);
-+   slot->config.picture.pps_data.entropy_coding_mode_flag =
-+      s->profile != NVENC_PROFILE_BASELINE;
-+   slot->config.picture.pps_data.transform_8x8_mode_flag =
-+      s->profile == NVENC_PROFILE_HIGH;
-+   if (s->profile == NVENC_PROFILE_HIGH) {
-+      slot->config.md.intra_luma8x8_mode_enable = 0x1ff;
-+      slot->config.md.ip_search_mode |= 2;
-+   }
-+   slot->config_qp = qp;
++
++   nouveau_nvenc_h264_fill_surf_cfg(&slot->config.picture.refpic_cfg,
++                                    s->coded_width, s->coded_height, s->pitch,
++                                    true, 0, 0);
++   nouveau_nvenc_h264_fill_surf_cfg(&slot->config.picture.input_cfg,
++                                    s->coded_width, s->coded_height, s->pitch,
++                                    false, 2, 0);
++   nouveau_nvenc_h264_fill_surf_cfg(&slot->config.picture.outputpic_cfg,
++                                    s->coded_width, s->coded_height, s->pitch,
++                                    true, 0, 0);
++
++   slot->config.picture.pic_control.hist_buf_size = NVENC_DEFAULT_HIST_SIZE;
++   slot->config.picture.pic_control.bitstream_buf_size = 4u << 20;
++   apply_profile_fields(s, &slot->config);
++   slot->qp = qp;
 +   return 0;
 +}
 +
 +static void
-+configure_picture(struct nouveau_nvenc_h264_config *config,
-+                  enum nvenc_picture_type type, uint32_t sequence,
-+                  uint32_t frame_num)
++configure_picture(const struct nvenc_backend *s,
++                  struct nouveau_nvenc_h264_config *config,
++                  const struct nvenc_surface *surface,
++                  enum nvenc_picture_type type, unsigned qp,
++                  uint32_t sequence, uint32_t frame_num)
 +{
-+   nvenc_h264_drv_pic_setup_s *picture = &config->picture;
 +   const bool idr = type == NVENC_PICTURE_IDR;
 +
-+   picture->pic_control.pic_type = idr ? 3 : 0;
-+   picture->pic_control.ref_pic_flag = 1;
-+   picture->pic_control.frame_num = idr ? 0 : frame_num & 0x0f;
-+   picture->pic_control.idr_pic_id = idr ? sequence & 0xffff : 0;
-+   picture->pic_control.l0[0] = idr ? -1 : 0;
-+   picture->pic_control.l1[0] = -1;
-+   config->slice.force_intra = idr;
++   nouveau_nvenc_90b7_apply_defaults(config, idr);
++   apply_profile_fields(s, config);
++   nouveau_nvenc_h264_set_picture_type(config, idr, frame_num,
++                                       idr ? (sequence & 0xffffu) : 0u);
++
++   for (unsigned i = 0; i < 3; i++)
++      config->picture.rate_control.QP[i] = qp;
++   config->slice.qp_avr = qp;
++
++   if (surface) {
++      nouveau_nvenc_h264_fill_surf_cfg(
++         &config->picture.input_cfg, s->coded_width, s->coded_height,
++         surface->pitch, false, surface->block_height,
++         (uint32_t)(surface->chroma_offset - surface->luma_offset));
++   }
 +}
 +
 +static int
@@ -940,7 +945,7 @@ index 00000000000..c43fc827e91
 +      return ret;
 +   }
 +   s->allocated = true;
-+   const uint32_t handle = 0xbeefb7 + s->generation;
++   const uint32_t handle = 0xbeefb7u + s->generation;
 +   struct {
 +      struct nvif_ioctl_v0 ioctl;
 +      struct nvif_ioctl_new_v0 object;
@@ -1035,9 +1040,10 @@ index 00000000000..c43fc827e91
 +   pthread_mutex_init(&s->mutex, NULL);
 +   s->width = width;
 +   s->height = height;
-+   s->coded_width = (width + 15) & ~15u;
-+   s->coded_height = (height + 15) & ~15u;
-+   s->pitch = (width + 63) & ~63u;
++   s->coded_width = (width + 15u) & ~15u;
++   s->coded_height = (height + 15u) & ~15u;
++   s->pitch = (width + 63u) & ~63u;
++   s->init_qp = qp;
 +   s->profile = profile;
 +   s->level =
 +      nouveau_nvenc_h264_level(width, height, frame_rate_num, frame_rate_den);
@@ -1053,7 +1059,7 @@ index 00000000000..c43fc827e91
 +      goto fail;
 +   }
 +   for (unsigned i = 0; i < SHARED_BUFFERS; i++) {
-+      ret = allocate(s->fd, &s->shared[i], 4 << 20, shared_domain(i));
++      ret = allocate(s->fd, &s->shared[i], 4u << 20, shared_domain(i));
 +      if (ret) {
 +         mesa_loge("NVENC shared buffer allocation %u failed: %d", i, ret);
 +         goto fail;
@@ -1061,9 +1067,9 @@ index 00000000000..c43fc827e91
 +   }
 +   for (unsigned i = 0; i < NVENC_SLOTS; i++) {
 +      for (unsigned j = 0; j < SLOT_BUFFERS; j++) {
-+         size_t size = j <= SLOT_CONFIG ? 4096 : (4 << 20);
++         size_t size = j <= SLOT_CONFIG ? 4096u : (4u << 20);
 +         if (j == SLOT_STATUS)
-+            size = (sizeof(nvenc_stat_data_s) + 4095) & ~(size_t)4095;
++            size = (sizeof(nvenc_stat_data_s) + 4095u) & ~(size_t)4095u;
 +         ret = allocate(s->fd, &s->slots[i].buffers[j], size, slot_domain(j));
 +         if (ret) {
 +            mesa_loge("NVENC slot buffer allocation slot=%u buffer=%u "
@@ -1086,116 +1092,15 @@ index 00000000000..c43fc827e91
 +   return ret;
 +}
 +
-+struct bits {
-+   uint8_t data[128];
-+   unsigned count;
-+};
-+
-+static void
-+put_bits(struct bits *b, unsigned v, unsigned n)
-+{
-+   for (unsigned i = n; i; i--) {
-+      b->data[b->count / 8] |= ((v >> (i - 1)) & 1) << (7 - b->count % 8);
-+      b->count++;
-+   }
-+}
-+
-+static void
-+put_ue(struct bits *b, unsigned v)
-+{
-+   unsigned n = 1;
-+   for (unsigned x = v + 1; x > 1; x >>= 1)
-+      n++;
-+   put_bits(b, 0, n - 1);
-+   put_bits(b, v + 1, n);
-+}
-+
-+static void
-+put_se(struct bits *b, int v)
-+{
-+   put_ue(b, v <= 0 ? -2 * v : 2 * v - 1);
-+}
-+
 +static size_t
-+nal(struct bits *b, uint8_t type, uint8_t *out)
++headers(const struct nvenc_backend *s, const struct nouveau_nvenc_h264_config *cfg,
++        uint8_t *out, size_t capacity)
 +{
-+   put_bits(b, 1, 1);
-+   while (b->count % 8)
-+      put_bits(b, 0, 1);
-+   memcpy(out, "\0\0\0\1", 4);
-+   out[4] = type;
-+   size_t used = 5;
-+   unsigned zeros = 0;
-+   for (unsigned i = 0; i < b->count / 8; i++) {
-+      uint8_t value = b->data[i];
-+      if (zeros == 2 && value <= 3) {
-+         out[used++] = 3;
-+         zeros = 0;
-+      }
-+      out[used++] = value;
-+      zeros = value ? 0 : zeros + 1;
-+   }
-+   return used;
-+}
-+
-+static size_t
-+headers(const struct nvenc_backend *s, unsigned qp, uint8_t *out)
-+{
-+   struct bits a = {0}, b = {0};
-+   const bool high = s->profile == NVENC_PROFILE_HIGH;
-+
-+   put_bits(&a, nvenc_profile_idc(s->profile), 8);
-+   put_bits(&a, s->profile == NVENC_PROFILE_BASELINE ? 0xc0 : 0x00, 8);
-+   put_bits(&a, s->level, 8);
-+   put_ue(&a, 0);
-+   if (high) {
-+      put_ue(&a, 1);
-+      put_ue(&a, 0);
-+      put_ue(&a, 0);
-+      put_bits(&a, 0, 1);
-+      put_bits(&a, 0, 1);
-+   }
-+   put_ue(&a, 0);
-+   put_ue(&a, 2);
-+   put_ue(&a, 1);
-+   put_bits(&a, 0, 1);
-+   put_ue(&a, s->coded_width / 16 - 1);
-+   put_ue(&a, s->coded_height / 16 - 1);
-+   put_bits(&a, 1, 1);
-+   put_bits(&a, 1, 1);
-+   const bool crop =
-+      s->width != s->coded_width || s->height != s->coded_height;
-+   put_bits(&a, crop, 1);
-+   if (crop) {
-+      put_ue(&a, 0);
-+      put_ue(&a, (s->coded_width - s->width) / 2);
-+      put_ue(&a, 0);
-+      put_ue(&a, (s->coded_height - s->height) / 2);
-+   }
-+   put_bits(&a, 0, 1);
-+
-+   put_ue(&b, 0);
-+   put_ue(&b, 0);
-+   put_bits(&b, s->profile != NVENC_PROFILE_BASELINE, 1);
-+   put_bits(&b, 0, 1);
-+   put_ue(&b, 0);
-+   put_ue(&b, 0);
-+   put_ue(&b, 0);
-+   put_bits(&b, 0, 1);
-+   put_bits(&b, 0, 2);
-+   put_se(&b, (int)qp - 26);
-+   put_se(&b, 0);
-+   put_se(&b, 0);
-+   put_bits(&b, 1, 1);
-+   put_bits(&b, 0, 1);
-+   put_bits(&b, 0, 1);
-+   if (high) {
-+      put_bits(&b, 1, 1);
-+      put_bits(&b, 0, 1);
-+      put_se(&b, 0);
-+   }
-+   size_t bytes = nal(&a, 0x67, out);
-+   return bytes + nal(&b, 0x68, out + bytes);
++   size_t bytes = 0;
++   if (!nouveau_nvenc_h264_idr_headers_crop(cfg, s->width, s->height, out,
++                                            capacity, &bytes))
++      return 0;
++   return bytes;
 +}
 +
 +static void
@@ -1204,17 +1109,24 @@ index 00000000000..c43fc827e91
 +{
 +   const uint8_t *planes[] = {y, uv};
 +   const unsigned pitches[] = {y_pitch, uv_pitch};
++   uint8_t *base = slot->buffers[SLOT_INPUT].map;
++   const size_t chroma_off =
++      (size_t)slot->config.picture.input_cfg.chroma_top_frm_offset << 8;
++
++   /* input_cfg uses block_height = 2 (4 GOBs = 32 rows per block). */
 +   for (unsigned plane = 0; plane < 2; plane++) {
-+      uint8_t *map = slot->buffers[plane ? SLOT_INPUT_UV : SLOT_INPUT_Y].map;
-+      for (unsigned row = 0; row < (s->coded_height >> plane); row++) {
-+         unsigned source_y =
-+            row < (s->height >> plane) ? row : (s->height >> plane) - 1;
++      uint8_t *map = plane ? (base + chroma_off) : base;
++      const unsigned plane_h = s->coded_height >> plane;
++      const unsigned vis_h = s->height >> plane;
++      for (unsigned row = 0; row < plane_h; row++) {
++         const unsigned source_y = row < vis_h ? row : vis_h - 1u;
++         const uint8_t *src_row = planes[plane] + (size_t)source_y * pitches[plane];
 +         for (unsigned x = 0; x < s->pitch; x++) {
-+            unsigned source_x = x < s->width ? x
-+                                             : s->width - (plane ? 2 : 1) +
-+                                                  (plane ? x % 2 : 0);
-+            map[gob_offset(x, row, s->pitch, 2)] =
-+               planes[plane][(size_t)source_y * pitches[plane] + source_x];
++            const unsigned source_x = x < s->width
++                                         ? x
++                                         : s->width - (plane ? 2u : 1u) +
++                                              (plane ? (x & 1u) : 0u);
++            map[gob_offset(x, row, s->pitch, 4u)] = src_row[source_x];
 +         }
 +      }
 +   }
@@ -1226,54 +1138,51 @@ index 00000000000..c43fc827e91
 +{
 +   struct buffer *push = &slot->buffers[SLOT_PUSH];
 +   struct buffer *fence = &slot->buffers[SLOT_FENCE];
-+   const uint64_t luma = surface ? surface->address + surface->luma_offset
-+                                 : slot->buffers[SLOT_INPUT_Y].info.offset;
-+   const uint64_t chroma = surface ? surface->address + surface->chroma_offset
-+                                   : slot->buffers[SLOT_INPUT_UV].info.offset;
-+   struct {
-+      uint32_t method;
-+      uint64_t address;
-+   } addresses[] = {
-+      {NVC7B7_SET_IN_DRV_PIC_SETUP, slot->buffers[SLOT_CONFIG].info.offset},
-+      {NVC7B7_SET_IN_CUR_PIC, luma},
-+      {NVC7B7_SET_IN_CUR_PIC_CHROMA_U, chroma},
-+      {NVC7B7_SET_IN_CUR_PIC_CHROMA_V, chroma},
-+      {NVC7B7_SET_OUT_REF_PIC_LUMA,
-+       s->shared[recon_y(slot->recon_index)].info.offset},
-+      {NVC7B7_SET_OUT_REF_PIC_CHROMA,
-+       s->shared[recon_uv(slot->recon_index)].info.offset},
-+      {NVC7B7_SET_IOHISTORY, s->shared[SHARED_HISTORY].info.offset},
-+      {NVC7B7_SET_OUT_ENC_STATUS, slot->buffers[SLOT_STATUS].info.offset},
-+      {NVC7B7_SET_OUT_BITSTREAM, slot->buffers[SLOT_BITSTREAM].info.offset},
-+      {NVC7B7_SET_OUT_COLOC_DATA,
-+       s->shared[coloc(slot->recon_index)].info.offset},
-+   };
++   const uint64_t input = surface ? surface->address + surface->luma_offset
++                                  : slot->buffers[SLOT_INPUT].info.offset;
++   const uint32_t ctrl = NV90B7_CONTROL_PARAMS_CODEC_H264 |
++                         NV90B7_CONTROL_PARAMS_FORCE_OUT_PIC |
++                         NV90B7_CONTROL_PARAMS_FORCE_OUT_COL |
++                         NV90B7_CONTROL_PARAMS_GPTIMER_ON;
++
 +   uint32_t *cursor = push->map;
-+   method(&cursor, 0, s->object_handle);
-+   method(&cursor, NVC7B7_SET_APPLICATION_ID, 1);
-+   method(&cursor, NVC7B7_SET_CONTROL_PARAMS, 3);
-+   method(&cursor, NVC7B7_SET_PICTURE_INDEX, slot->seq);
-+   for (unsigned i = 0; i < ARRAY_SIZE(addresses); i++)
-+      method(&cursor, addresses[i].method, addresses[i].address >> 8);
-+   method(&cursor, NVC7B7_SET_IN_COLOC_DATA,
++   method(&cursor, 0x0000u, s->object_handle);
++   method(&cursor, NV90B7_SET_APPLICATION_ID, 0u);
++   method(&cursor, NV90B7_SET_CONTROL_PARAMS, ctrl);
++   method(&cursor, NV90B7_SET_PICTURE_INDEX, slot->seq);
++   method(&cursor, NV90B7_SET_RC_STAT, 0u);
++   method(&cursor, NV90B7_SET_IN_DRV_PIC_SETUP,
++          slot->buffers[SLOT_CONFIG].info.offset >> 8);
++   method(&cursor, NV90B7_SET_OUT_ENC_STATUS,
++          slot->buffers[SLOT_STATUS].info.offset >> 8);
++   method(&cursor, NV90B7_SET_OUT_BITSTREAM,
++          slot->buffers[SLOT_BITSTREAM].info.offset >> 8);
++   method(&cursor, NV90B7_SET_IOHISTORY, s->shared[SHARED_HISTORY].info.offset >> 8);
++   method(&cursor, NV90B7_SET_RC_DATA, 0u);
++   method(&cursor, NV90B7_SET_IN_COLOC_DATA,
 +          slot->picture_type == NVENC_PICTURE_P
-+             ? s->shared[coloc(s->last_recon)].info.offset >> 8
-+             : 0);
++             ? (uint32_t)(s->shared[coloc(s->last_recon)].info.offset >> 8)
++             : 0u);
++   method(&cursor, NV90B7_SET_OUT_COLOC_DATA,
++          s->shared[coloc(slot->recon_index)].info.offset >> 8);
++   method(&cursor, NV90B7_SET_OUT_REF_PIC,
++          s->shared[recon_buf(slot->recon_index)].info.offset >> 8);
++   method(&cursor, NV90B7_SET_IN_CUR_PIC, input >> 8);
++
 +   if (slot->picture_type == NVENC_PICTURE_P) {
-+      method(&cursor, NVC7B7_SET_IN_REF_PIC0_LUMA,
-+             s->shared[recon_y(s->last_recon)].info.offset >> 8);
-+      method(&cursor, NVC7B7_SET_IN_REF_PIC0_CHROMA,
-+             s->shared[recon_uv(s->last_recon)].info.offset >> 8);
-+      method(&cursor, NVC7B7_SET_IN_MEPRED_DATA,
++      method(&cursor, NV90B7_SET_IN_MEPRED_DATA,
 +             s->shared[mepred(s->last_recon)].info.offset >> 8);
-+      method(&cursor, NVC7B7_SET_OUT_MEPRED_DATA,
++      method(&cursor, NV90B7_SET_OUT_MEPRED_DATA,
 +             s->shared[mepred(slot->recon_index)].info.offset >> 8);
++      method(&cursor, NV90B7_SET_IN_REF_PIC(0),
++             s->shared[recon_buf(s->last_recon)].info.offset >> 8);
 +   }
-+   method(&cursor, NVC7B7_EXECUTE, 0);
-+   method(&cursor, NVC7B7_SEMAPHORE_A, fence->info.offset >> 32);
-+   method(&cursor, NVC7B7_SEMAPHORE_B, fence->info.offset);
-+   method(&cursor, NVC7B7_SEMAPHORE_C, slot->seq);
-+   method(&cursor, NVC7B7_SEMAPHORE_D, 0);
++
++   method(&cursor, NV90B7_EXECUTE, 0u);
++   method(&cursor, NV90B7_SEMAPHORE_A, fence->info.offset >> 32);
++   method(&cursor, NV90B7_SEMAPHORE_B, fence->info.offset);
++   method(&cursor, NV90B7_SEMAPHORE_C, slot->seq);
++   method(&cursor, NV90B7_SEMAPHORE_D, 0u);
 +
 +   struct bo_entry {
 +      uint32_t handle;
@@ -1292,28 +1201,21 @@ index 00000000000..c43fc827e91
 +      list[count++] = (struct bo_entry){surface->handle, surface->address,
 +                                        NOUVEAU_GEM_DOMAIN_VRAM, true};
 +   } else {
-+      ADD_BO(&slot->buffers[SLOT_INPUT_Y], NOUVEAU_GEM_DOMAIN_VRAM, true);
-+      ADD_BO(&slot->buffers[SLOT_INPUT_UV], NOUVEAU_GEM_DOMAIN_VRAM, true);
++      ADD_BO(&slot->buffers[SLOT_INPUT], NOUVEAU_GEM_DOMAIN_VRAM, true);
 +   }
 +   ADD_BO(&slot->buffers[SLOT_STATUS], NOUVEAU_GEM_DOMAIN_GART, false);
 +   ADD_BO(&slot->buffers[SLOT_BITSTREAM], NOUVEAU_GEM_DOMAIN_GART, false);
-+   ADD_BO(&s->shared[recon_y(slot->recon_index)],
-+          NOUVEAU_GEM_DOMAIN_VRAM, false);
-+   ADD_BO(&s->shared[recon_uv(slot->recon_index)],
++   ADD_BO(&s->shared[recon_buf(slot->recon_index)],
 +          NOUVEAU_GEM_DOMAIN_VRAM, false);
 +   ADD_BO(&s->shared[SHARED_HISTORY], NOUVEAU_GEM_DOMAIN_GART, false);
-+   ADD_BO(&s->shared[coloc(slot->recon_index)], NOUVEAU_GEM_DOMAIN_GART,
-+          false);
-+   ADD_BO(&s->shared[mepred(slot->recon_index)], NOUVEAU_GEM_DOMAIN_GART,
-+          false);
++   ADD_BO(&s->shared[coloc(slot->recon_index)], NOUVEAU_GEM_DOMAIN_GART, false);
 +   if (slot->picture_type == NVENC_PICTURE_P) {
-+      ADD_BO(&s->shared[recon_y(s->last_recon)],
-+             NOUVEAU_GEM_DOMAIN_VRAM, true);
-+      ADD_BO(&s->shared[recon_uv(s->last_recon)],
++      ADD_BO(&s->shared[recon_buf(s->last_recon)],
 +             NOUVEAU_GEM_DOMAIN_VRAM, true);
 +      ADD_BO(&s->shared[coloc(s->last_recon)], NOUVEAU_GEM_DOMAIN_GART, true);
-+      ADD_BO(&s->shared[mepred(s->last_recon)], NOUVEAU_GEM_DOMAIN_GART,
-+             true);
++      ADD_BO(&s->shared[mepred(s->last_recon)], NOUVEAU_GEM_DOMAIN_GART, true);
++      ADD_BO(&s->shared[mepred(slot->recon_index)], NOUVEAU_GEM_DOMAIN_GART,
++             false);
 +   }
 +#undef ADD_BO
 +   struct drm_nouveau_gem_pushbuf_bo bos[ARRAY_SIZE(list)] = {0};
@@ -1330,7 +1232,7 @@ index 00000000000..c43fc827e91
 +   }
 +   struct drm_nouveau_gem_pushbuf_push segment = {
 +      .bo_index = 0,
-+      .length = (cursor - (uint32_t *)push->map) * 4,
++      .length = (cursor - (uint32_t *)push->map) * 4u,
 +   };
 +   struct drm_nouveau_gem_pushbuf submit = {
 +      .channel = s->channel.channel,
@@ -1402,8 +1304,6 @@ index 00000000000..c43fc827e91
 +   }
 +   if (type == NVENC_PICTURE_P && !s->has_reference)
 +      type = NVENC_PICTURE_IDR;
-+   if (slot->config_qp != qp && (ret = make_config(s, slot, qp)))
-+      goto done;
 +   if (surface) {
 +      ret = surface_wait(s->fd, surface->handle);
 +      if (ret)
@@ -1414,25 +1314,29 @@ index 00000000000..c43fc827e91
 +
 +   struct nouveau_nvenc_h264_config config = slot->config;
 +   slot->picture_type = type;
-+   slot->recon_index = s->has_reference ? 1 - s->last_recon : 0;
++   slot->recon_index = s->has_reference ? 1u - s->last_recon : 0u;
 +   slot->seq = ++s->sequence;
 +   if (!slot->seq)
 +      slot->seq = ++s->sequence;
 +   if (type == NVENC_PICTURE_IDR)
 +      s->frame_num = 0;
 +   else
-+      s->frame_num = (s->frame_num + 1) & 0x0f;
-+   configure_picture(&config, type, slot->seq, s->frame_num);
++      s->frame_num = (s->frame_num + 1u) & 0xffu;
++
++   configure_picture(s, &config, surface, type, qp, slot->seq, s->frame_num);
++
 +   const unsigned fault_frame = debug_get_option_nvenc_fault_frame();
 +   if (fault_frame && ++s->frames == fault_frame) {
 +      mesa_logw("injecting fault on frame %u", s->frames);
-+      memset(&config.me, 0, sizeof(config.me));
-+      memset(&config.md, 0, sizeof(config.md));
-+      memset(&config.quant, 0, sizeof(config.quant));
++      memset(config.me_words, 0, sizeof(config.me_words));
++      memset(config.md_words, 0, sizeof(config.md_words));
++      memset(config.quant_words, 0, sizeof(config.quant_words));
 +      memset(&config.slice, 0, sizeof(config.slice));
 +   }
++
++   slot->config = config;
 +   memcpy(slot->buffers[SLOT_CONFIG].map, &config, sizeof(config));
-+   memset(slot->buffers[SLOT_STATUS].map, 0xcd, 128);
++   memset(slot->buffers[SLOT_STATUS].map, 0, 128);
 +   __atomic_store_n((uint32_t *)slot->buffers[SLOT_FENCE].map, 0,
 +                    __ATOMIC_RELEASE);
 +   slot->qp = qp;
@@ -1478,8 +1382,10 @@ index 00000000000..c43fc827e91
 +                             struct nvenc_ticket *ticket)
 +{
 +   if (!s || !surface || !ticket || qp > 51 || !surface->handle ||
-+       surface->pitch != s->pitch || (surface->address & 0xff) ||
-+       (surface->luma_offset & 0xff) || (surface->chroma_offset & 0xff))
++       surface->pitch < s->coded_width || (surface->pitch & 63u) ||
++       surface->block_height > 3u || (surface->address & 0xffu) ||
++       (surface->luma_offset & 0xffu) || (surface->chroma_offset & 0xffu) ||
++       surface->chroma_offset <= surface->luma_offset)
 +      return -EINVAL;
 +   return submit(s, NULL, 0, NULL, 0, surface, qp, type, ticket);
 +}
@@ -1530,47 +1436,50 @@ index 00000000000..c43fc827e91
 +      ret = -EAGAIN;
 +      goto done;
 +   }
++
 +   nvenc_pic_stat_s stat;
 +   memcpy(&stat, slot->buffers[SLOT_STATUS].map, sizeof(stat));
-+   const unsigned expected_pic_type =
-+      slot->picture_type == NVENC_PICTURE_IDR ? 3 : 0;
-+   if (stat.picture_index != ticket->seq || stat.error_status ||
-+       stat.ucode_error_status || stat.pic_type != expected_pic_type ||
-+       stat.num_slices != 1 || !stat.total_bit_count ||
-+       stat.total_bit_count > (4u << 20) * 8) {
-+      mesa_loge("NVENC status rejected: index=%u/%u error=%u ucode=0x%x "
-+                "type=%u/%u slices=%u bits=%u",
-+                stat.picture_index, ticket->seq, stat.error_status,
-+                stat.ucode_error_status, (unsigned)stat.pic_type,
-+                expected_pic_type, (unsigned)stat.num_slices,
-+                stat.total_bit_count);
++   unsigned coded = 0;
++   if (!nouveau_nvenc_h264_idr_feedback(&stat, true, ticket->seq, 4u << 20,
++                                        &coded)) {
++      const uint32_t *words = (const uint32_t *)&stat;
++      mesa_loge("NVENC status rejected: index=%u/%u status=0x%x err=0x%x "
++                "slices=%u type=%u bits=%u",
++                words[0], ticket->seq, words[1], words[6],
++                words[4] >> 16, words[4] & 0xffffu, words[2]);
 +      ret = -EIO;
 +      channel_reset(s);
 +      goto done;
 +   }
++
 +   uint8_t parameter_sets[256];
-+   const size_t prefix = headers(s, slot->qp, parameter_sets);
-+   const size_t coded = (stat.total_bit_count + 7) / 8;
++   size_t prefix = 0;
++   if (slot->picture_type == NVENC_PICTURE_IDR) {
++      prefix = headers(s, &slot->config, parameter_sets, sizeof(parameter_sets));
++      if (!prefix) {
++         ret = -EIO;
++         slot->busy = false;
++         goto done;
++      }
++   }
++
 +   if (prefix + coded > capacity) {
 +      ret = -ENOSPC;
 +      slot->busy = false;
 +      goto done;
 +   }
-+   memcpy(output, parameter_sets, prefix);
-+   memcpy((uint8_t *)output + prefix, slot->buffers[SLOT_BITSTREAM].map,
-+          coded);
++   if (prefix)
++      memcpy(output, parameter_sets, prefix);
++   memcpy((uint8_t *)output + prefix, slot->buffers[SLOT_BITSTREAM].map, coded);
 +   *bytes = prefix + coded;
 +   slot->busy = false;
 +done:
 +   pthread_mutex_unlock(&s->mutex);
 +   return ret;
 +}
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h
-new file mode 100644
-index 00000000000..325dd9fc991
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,72 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
@@ -1611,6 +1520,7 @@ index 00000000000..325dd9fc991
 +   uint32_t luma_offset;
 +   uint32_t chroma_offset;
 +   unsigned pitch;
++   uint8_t block_height;
 +};
 +
 +struct nvenc_ticket {
@@ -1642,17 +1552,12 @@ index 00000000000..325dd9fc991
 +void nvenc_backend_destroy(struct nvenc_backend *s);
 +
 +#endif
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_config.c b/src/gallium/drivers/nouveau/nouveau_nvenc_config.c
-new file mode 100644
-index 00000000000..c8b50142e91
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_config.c
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,45 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
-+ * libnvcuvid.so.615.78.08 SHA-256
-+ * 6a3595cd70645bf07cf4af5a91d709d1a91bc940dd8cb0a82868ca8be0967a5e
 + */
 +#include <errno.h>
 +#include <string.h>
@@ -1668,26 +1573,36 @@ index 00000000000..c8b50142e91
 +   if (!output || qp > 51 || width < 128 || width > 1920 || height < 96 ||
 +       height > 1088 || (width & 15) || (height & 15))
 +      return -EINVAL;
++
 +   struct nouveau_nvenc_h264_config config;
 +   if (!nouveau_nvenc_h264_idr_config(&config, width, height, qp, 4u << 20,
 +                                      4u << 20, false))
 +      return -EIO;
-+   const unsigned mb_w = width / 16, mb = mb_w * (height / 16);
-+   config.picture.pic_control.hist_buf_size = (mb_w * 384u + 255u) & ~255u;
-+   config.picture.gpTimer_timeout_val = 46080u * (mb > 3600u ? mb : 3600u);
-+   unsigned char *bytes = (unsigned char *)&config;
-+   for (unsigned r = 0; r < nvenc_overlay_run_count; r++)
-+      memcpy(bytes + nvenc_overlay_runs[r].offset,
-+             nvenc_overlay_runs[r].bytes, nvenc_overlay_runs[r].length);
++
++   nouveau_nvenc_90b7_apply_defaults(&config, true);
++
++   /* Match class 0x90b7 rate-control / pic_control defaults from trace */
++   config.picture_words[0x0b8 / 4] = 0x01000000u;
++   config.picture_words[0x0bc / 4] = 0x00010100u;
++   config.picture_words[0x1a8 / 4] = 0x0000005cu;
++   config.picture_words[0x1b4 / 4] = 0x00000100u;
++   config.picture_words[0x1b8 / 4] = 0x00000100u;
++   config.picture_words[0x1bc / 4] = 0x00002500u;
++   config.picture_words[0x1c0 / 4] = 0x00000000u;
++   config.picture_words[0x1c4 / 4] = 0x00000000u;
++   config.picture_words[0x1d4 / 4] = 0x00000400u;
++
++   config.slice.disable_deblocking_filter_idc = 0;
++   config.slice.force_intra = 0;
++   config.slice.qp_slice_min = 15;
++   config.slice.qp_slice_max = 51;
++
 +   *output = config;
 +   return 0;
 +}
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c
-new file mode 100644
-index 00000000000..b800d0531c9
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,381 @@
 +#include <stddef.h>
 +#include <string.h>
 +
@@ -1698,8 +1613,20 @@ index 00000000000..b800d0531c9
 +_Static_assert(sizeof(nvenc_h264_drv_pic_setup_s) == 512, "picture setup ABI");
 +_Static_assert(sizeof(nvenc_h264_slice_control_s) == 128, "slice setup ABI");
 +_Static_assert(sizeof(nvenc_pic_stat_s) == 128, "picture feedback ABI");
-+_Static_assert(offsetof(struct nouveau_nvenc_h264_config, slice) ==
-+               NOUVEAU_NVENC_H264_PICTURE_RESERVED_BYTES, "reserved picture prefix");
++_Static_assert(offsetof(struct nouveau_nvenc_h264_config, me_words) == 0x200u,
++               "ME control offset");
++_Static_assert(offsetof(struct nouveau_nvenc_h264_config, md_words) == 0x300u,
++               "MD control offset");
++_Static_assert(offsetof(struct nouveau_nvenc_h264_config, quant_words) == 0x400u,
++               "quant control offset");
++_Static_assert(offsetof(struct nouveau_nvenc_h264_config, slice) == 0x500u,
++               "slice control offset");
++
++static inline unsigned
++nvenc_align_up(unsigned v, unsigned a)
++{
++   return (v + a - 1u) & ~(a - 1u);
++}
 +
 +unsigned
 +nouveau_nvenc_h264_level(unsigned width, unsigned height,
@@ -1735,6 +1662,33 @@ index 00000000000..b800d0531c9
 +   return 52;
 +}
 +
++void
++nouveau_nvenc_h264_fill_surf_cfg(nvenc_h264_surface_cfg_s *cfg,
++                                 unsigned width, unsigned height,
++                                 unsigned pitch, bool tiled_16x16,
++                                 unsigned block_height, uint32_t chroma_offset)
++{
++   const unsigned gob_rows = 8u << (tiled_16x16 ? 2u : block_height);
++   const unsigned luma_rows = nvenc_align_up(height, gob_rows);
++   const unsigned luma_bot = (pitch * nvenc_align_up(height / 2u, 16u)) >> 8;
++   const unsigned chroma_top =
++      chroma_offset ? (chroma_offset >> 8) : ((pitch * luma_rows) >> 8);
++   const unsigned chroma_bot =
++      chroma_top + ((pitch * nvenc_align_up(luma_rows / 4u, gob_rows)) >> 8);
++
++   memset(cfg, 0, sizeof(*cfg));
++   cfg->frame_width_minus1 = width - 1u;
++   cfg->frame_height_minus1 = height - 1u;
++   cfg->sfc_pitch = pitch;
++   cfg->sfc_pitch_chroma = pitch;
++   cfg->luma_top_frm_offset = 0;
++   ((uint32_t *)cfg)[0x10 / 4] = luma_bot;
++   cfg->chroma_top_frm_offset = chroma_top;
++   ((uint32_t *)cfg)[0x18 / 4] = chroma_bot;
++   cfg->tiled_16x16 = tiled_16x16 ? 1u : 0u;
++   cfg->block_height = tiled_16x16 ? 0u : block_height;
++}
++
 +bool
 +nouveau_nvenc_h264_idr_config(struct nouveau_nvenc_h264_config *config,
 +                              unsigned width, unsigned height, unsigned qp,
@@ -1747,71 +1701,101 @@ index 00000000000..b800d0531c9
 +       history_bytes < (uint64_t)(width / 16) * (height / 16) * H264_HIST_BLOCK_SIZE + 4096)
 +      return false;
 +
++   const unsigned pitch = nvenc_align_up(width, 64u);
++
 +   memset(config, 0, sizeof(*config));
 +   nvenc_h264_drv_pic_setup_s *picture = &config->picture;
 +   picture->magic = NV_MSENC_DRV_MAGIC_VALUE;
-+   nvenc_h264_surface_cfg_s surface = {
-+      .frame_width_minus1 = width - 1,
-+      .frame_height_minus1 = height - 1,
-+      .sfc_pitch = width,
-+      .sfc_pitch_chroma = width,
-+      .tiled_16x16 = 1,
-+   };
-+   picture->input_cfg = surface;
-+   picture->refpic_cfg = surface;
-+   picture->outputpic_cfg = surface;
++
++   nouveau_nvenc_h264_fill_surf_cfg(&picture->refpic_cfg, width, height, pitch,
++                                    true, 0, 0);
++   nouveau_nvenc_h264_fill_surf_cfg(&picture->input_cfg, width, height, pitch,
++                                    false, 2, 0);
++   nouveau_nvenc_h264_fill_surf_cfg(&picture->outputpic_cfg, width, height,
++                                    pitch, true, 0, 0);
++
 +   picture->sps_data.profile_idc = 66;
 +   picture->sps_data.level_idc = 40;
 +   picture->sps_data.chroma_format_idc = 1;
 +   picture->sps_data.pic_order_cnt_type = 2;
++   picture->sps_data.log2_max_frame_num_minus4 = 4;
 +   picture->sps_data.frame_mbs_only = 1;
 +   picture->pps_data.pic_init_qp_minus26 = (int)qp - 26;
 +   picture->pps_data.deblocking_filter_control_present_flag = 1;
-+   picture->pic_control.pic_type = 3;
-+   picture->pic_control.ref_pic_flag = 1;
-+   picture->pic_control.slice_mode = 1;
-+   picture->pic_control.codec = 3;
-+   picture->pic_control.strips_in_frame = 1;
-+   picture->pic_control.slice_encoding_row_num = height / 16;
++
 +   picture->pic_control.bitstream_buf_size = bitstream_bytes;
 +   picture->pic_control.hist_buf_size = history_bytes;
-+   picture->pic_control.slice_control_offset = offsetof(struct nouveau_nvenc_h264_config, slice);
-+   picture->pic_control.me_control_offset = offsetof(struct nouveau_nvenc_h264_config, me);
-+   picture->pic_control.md_control_offset = offsetof(struct nouveau_nvenc_h264_config, md);
-+   picture->pic_control.q_control_offset = offsetof(struct nouveau_nvenc_h264_config, quant);
-+   picture->pic_control.wp_control_offset = offsetof(struct nouveau_nvenc_h264_config, weights);
-+   for (unsigned i = 0; i < 8; i++) {
-+      picture->pic_control.l0[i] = -1;
-+      picture->pic_control.l1[i] = -1;
-+   }
++   picture->pic_control.slice_control_offset =
++      offsetof(struct nouveau_nvenc_h264_config, slice);
++   picture->pic_control.me_control_offset =
++      offsetof(struct nouveau_nvenc_h264_config, me_words);
++   picture->pic_control.md_control_offset =
++      offsetof(struct nouveau_nvenc_h264_config, md_words);
++   picture->pic_control.q_control_offset =
++      offsetof(struct nouveau_nvenc_h264_config, quant_words);
++   picture->pic_control.wp_control_offset =
++      offsetof(struct nouveau_nvenc_h264_config, weights);
++
 +   for (unsigned i = 0; i < 3; i++) {
 +      picture->rate_control.QP[i] = qp;
 +      picture->rate_control.minQP[i] = qp;
 +      picture->rate_control.maxQP[i] = qp;
 +      picture->rate_control.rhopbi[i] = 1 << 8;
 +   }
-+   picture->rate_control.framerate = 24;
++   picture->rate_control.framerate = 30;
 +   picture->rate_control.buffersize = bitstream_bytes;
 +   picture->rate_control.gop_length = 1;
-+   picture->gpTimer_timeout_val = 81000000;
++
++   nouveau_nvenc_h264_set_picture_type(config, true, 0, 0);
++
 +   config->slice.num_mb = (width / 16) * (height / 16);
 +   config->slice.qp_avr = qp;
 +   config->slice.qp_slice_min = qp;
 +   config->slice.qp_slice_max = qp;
-+   config->slice.force_intra = 1;
-+   config->slice.disable_deblocking_filter_idc = 1;
-+   config->md.intra_luma4x4_mode_enable = 0x1ff;
-+   config->md.intra_luma16x16_mode_enable = 0xf;
-+   config->md.intra_chroma_mode_enable = 0xf;
-+   config->md.early_intra_mode_control = 3;
-+   config->md.ip_search_mode = 5;
++   config->slice.force_intra = 0;
++   config->slice.disable_deblocking_filter_idc = 0;
 +   config->md.force_ipcm = force_ipcm;
-+   config->me.hint_type0 = 0;
-+   config->me.hint_type1 = 1;
-+   config->me.hint_type2 = 2;
-+   config->me.hint_type3 = 3;
-+   config->me.hint_type4 = 4;
 +   return true;
++}
++
++void
++nouveau_nvenc_h264_set_picture_type(struct nouveau_nvenc_h264_config *config,
++                                    bool idr, uint32_t frame_num,
++                                    uint32_t idr_pic_id)
++{
++   nvenc_h264_drv_pic_setup_s *picture = &config->picture;
++   nvenc_h264_pic_control_s *pc = &picture->pic_control;
++
++   memset(pc->l0, -2, sizeof(pc->l0));
++   memset(pc->l1, -2, sizeof(pc->l1));
++
++   if (idr) {
++      memset(pc->temp_dist_l0, 0, sizeof(pc->temp_dist_l0));
++      memset(pc->temp_dist_l1, 0, sizeof(pc->temp_dist_l1));
++      memset(pc->dist_scale_factor, 0, sizeof(pc->dist_scale_factor));
++      pc->diff_pic_order_cnt_zero[0] = 0;
++      pc->diff_pic_order_cnt_zero[1] = 0;
++      pc->frame_num = 0;
++      pc->pic_order_cnt_lsb = 0;
++      pc->idr_pic_id = idr_pic_id & 0xffffu;
++      config->picture_words[0x1a8 / 4] = 0x0000005cu;
++   } else {
++      pc->l0[0] = 0;
++      memset(pc->temp_dist_l0, -1, sizeof(pc->temp_dist_l0));
++      pc->temp_dist_l0[0] = 1;
++      memset(pc->temp_dist_l1, -1, sizeof(pc->temp_dist_l1));
++      for (unsigned i = 0; i < 8; i++) {
++         pc->dist_scale_factor[i][0] = 0x0100;
++         for (unsigned j = 1; j < 8; j++)
++            pc->dist_scale_factor[i][j] = -1;
++      }
++      pc->diff_pic_order_cnt_zero[0] = 0xfefefefeu;
++      pc->diff_pic_order_cnt_zero[1] = 0xfefefefeu;
++      pc->frame_num = frame_num & 0xffu;
++      pc->pic_order_cnt_lsb = (frame_num & 0xffu) * 2u;
++      pc->idr_pic_id = 0;
++      config->picture_words[0x1a8 / 4] = 0x00000050u;
++   }
 +}
 +
 +bool
@@ -1819,18 +1803,29 @@ index 00000000000..b800d0531c9
 +                                bool completion_signalled, uint32_t picture_index,
 +                                unsigned bitstream_bytes, unsigned *output_bytes)
 +{
-+   if (!feedback || !output_bytes || !completion_signalled ||
-+       feedback->picture_index != picture_index || feedback->error_status ||
-+       feedback->ucode_error_status || feedback->pic_type != 3 || feedback->num_slices != 1 ||
-+       !feedback->total_bit_count ||
-+       (uint64_t)feedback->total_bit_count > (uint64_t)bitstream_bytes * 8)
++   if (!feedback || !output_bytes || !completion_signalled)
 +      return false;
-+   *output_bytes = ((uint64_t)feedback->total_bit_count + 7) / 8;
++
++   /* Class 0x90b7 pic_stat layout:
++    * [0] picture_index, [1] status (2 = done), [2] total_bit_count,
++    * [4] (num_slices << 16) | pic_type, [6] error_status. */
++   const uint32_t *words = (const uint32_t *)feedback;
++   const uint32_t status = words[1];
++   const uint32_t bits = words[2];
++   const uint32_t num_slices = words[4] >> 16;
++   const uint32_t err = words[6];
++
++   if (words[0] != picture_index || status != 2u || err != 0u ||
++       num_slices != 1u || !bits ||
++       (uint64_t)bits > (uint64_t)bitstream_bytes * 8u)
++      return false;
++
++   *output_bytes = ((uint64_t)bits + 7u) / 8u;
 +   return true;
 +}
 +
 +struct nvenc_h264_rbsp {
-+   uint8_t data[32];
++   uint8_t data[64];
 +   unsigned bits;
 +   bool overflow;
 +};
@@ -1895,8 +1890,9 @@ index 00000000000..b800d0531c9
 +}
 +
 +bool
-+nouveau_nvenc_h264_idr_headers(const struct nouveau_nvenc_h264_config *config,
-+                               uint8_t *data, size_t capacity, size_t *size)
++nouveau_nvenc_h264_idr_headers_crop(
++   const struct nouveau_nvenc_h264_config *config, unsigned visible_width,
++   unsigned visible_height, uint8_t *data, size_t capacity, size_t *size)
 +{
 +   if (!config || !data || !size)
 +      return false;
@@ -1907,30 +1903,30 @@ index 00000000000..b800d0531c9
 +   unsigned height = picture->input_cfg.frame_height_minus1 + 1;
 +   if (picture->magic != NV_MSENC_DRV_MAGIC_VALUE ||
 +       width < 128 || width > 1920 || height < 96 || height > 1088 ||
-+       (width & 15) || (height & 15) || sps->profile_idc != 66 || sps->level_idc != 40 ||
++       (width & 15) || (height & 15) ||
++       visible_width > width || visible_height > height ||
++       (visible_width & 1) || (visible_height & 1) ||
++       (sps->profile_idc != 66 && sps->profile_idc != 77 && sps->profile_idc != 100) ||
 +       sps->chroma_format_idc != 1 || sps->pic_order_cnt_type != 2 ||
-+       sps->log2_max_frame_num_minus4 || !sps->frame_mbs_only ||
-+       sps->stereo_mvc_enable || sps->separate_colour_plane_flag ||
-+       sps->lossless_qpprime_flag || pps->pic_param_set_id || pps->entropy_coding_mode_flag ||
-+       pps->num_ref_idx_l0_active_minus1 || pps->num_ref_idx_l1_active_minus1 ||
-+       pps->weighted_bipred_idc || pps->weighted_pred_flag || pps->pic_order_present_flag ||
-+       pps->chroma_qp_index_offset || pps->second_chroma_qp_index_offset ||
-+       pps->transform_8x8_mode_flag || pps->pic_init_qp_minus26 < -26 ||
-+       pps->pic_init_qp_minus26 > 25 || picture->pic_control.bit_depth_minus_8 ||
-+       picture->pic_control.pic_type != 3 || picture->pic_control.pic_struct ||
-+       picture->pic_control.frame_num || picture->pic_control.codec != 3 ||
-+       picture->refpic_cfg.frame_width_minus1 != width - 1 ||
-+       picture->refpic_cfg.frame_height_minus1 != height - 1 ||
-+       picture->outputpic_cfg.frame_width_minus1 != width - 1 ||
-+       picture->outputpic_cfg.frame_height_minus1 != height - 1)
++       !sps->frame_mbs_only || pps->pic_param_set_id ||
++       pps->pic_init_qp_minus26 < -26 || pps->pic_init_qp_minus26 > 25)
 +      return false;
 +
++   const bool crop = visible_width != width || visible_height != height;
++   const bool high = sps->profile_idc == 100;
 +   struct nvenc_h264_rbsp seq = {0}, pic = {0};
-+   nvenc_h264_bits(&seq, 66, 8);
-+   nvenc_h264_bits(&seq, 0xc0, 8);
-+   nvenc_h264_bits(&seq, 40, 8);
++   nvenc_h264_bits(&seq, sps->profile_idc, 8);
++   nvenc_h264_bits(&seq, sps->profile_idc == 66 ? 0xc0 : 0x00, 8);
++   nvenc_h264_bits(&seq, sps->level_idc, 8);
 +   nvenc_h264_ue(&seq, 0);
-+   nvenc_h264_ue(&seq, 0);
++   if (high) {
++      nvenc_h264_ue(&seq, 1);
++      nvenc_h264_ue(&seq, 0);
++      nvenc_h264_ue(&seq, 0);
++      nvenc_h264_bits(&seq, 0, 1);
++      nvenc_h264_bits(&seq, 0, 1);
++   }
++   nvenc_h264_ue(&seq, sps->log2_max_frame_num_minus4);
 +   nvenc_h264_ue(&seq, 2);
 +   nvenc_h264_ue(&seq, 1);
 +   nvenc_h264_bits(&seq, 0, 1);
@@ -1938,12 +1934,18 @@ index 00000000000..b800d0531c9
 +   nvenc_h264_ue(&seq, height / 16 - 1);
 +   nvenc_h264_bits(&seq, 1, 1);
 +   nvenc_h264_bits(&seq, 1, 1);
-+   nvenc_h264_bits(&seq, 0, 1);
++   nvenc_h264_bits(&seq, crop ? 1u : 0u, 1);
++   if (crop) {
++      nvenc_h264_ue(&seq, 0);
++      nvenc_h264_ue(&seq, (width - visible_width) / 2u);
++      nvenc_h264_ue(&seq, 0);
++      nvenc_h264_ue(&seq, (height - visible_height) / 2u);
++   }
 +   nvenc_h264_bits(&seq, 0, 1);
 +
 +   nvenc_h264_ue(&pic, 0);
 +   nvenc_h264_ue(&pic, 0);
-+   nvenc_h264_bits(&pic, 0, 1);
++   nvenc_h264_bits(&pic, pps->entropy_coding_mode_flag, 1);
 +   nvenc_h264_bits(&pic, 0, 1);
 +   nvenc_h264_ue(&pic, 0);
 +   nvenc_h264_ue(&pic, 0);
@@ -1956,8 +1958,13 @@ index 00000000000..b800d0531c9
 +   nvenc_h264_bits(&pic, pps->deblocking_filter_control_present_flag, 1);
 +   nvenc_h264_bits(&pic, pps->constrained_intra_pred_flag, 1);
 +   nvenc_h264_bits(&pic, 0, 1);
++   if (high) {
++      nvenc_h264_bits(&pic, pps->transform_8x8_mode_flag, 1);
++      nvenc_h264_bits(&pic, 0, 1);
++      nvenc_h264_se(&pic, 0);
++   }
 +
-+   uint8_t output[128];
++   uint8_t output[160];
 +   size_t seq_size = nvenc_h264_nal(&seq, 0x67, output);
 +   size_t pic_size = nvenc_h264_nal(&pic, 0x68, output + seq_size);
 +   if (!seq_size || !pic_size || capacity < seq_size + pic_size)
@@ -1966,19 +1973,24 @@ index 00000000000..b800d0531c9
 +   *size = seq_size + pic_size;
 +   return true;
 +}
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c.license b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c.license
-new file mode 100644
-index 00000000000..59d7f405ba7
++
++bool
++nouveau_nvenc_h264_idr_headers(const struct nouveau_nvenc_h264_config *config,
++                               uint8_t *data, size_t capacity, size_t *size)
++{
++   if (!config)
++      return false;
++   return nouveau_nvenc_h264_idr_headers_crop(
++      config, config->picture.input_cfg.frame_width_minus1 + 1,
++      config->picture.input_cfg.frame_height_minus1 + 1, data, capacity, size);
++}
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c.license
 @@ -0,0 +1 @@
 +SPDX-License-Identifier: MIT
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h
-new file mode 100644
-index 00000000000..4bad8fa77e1
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,91 @@
 +#ifndef NOUVEAU_NVENC_H264_H
 +#define NOUVEAU_NVENC_H264_H
 +
@@ -1988,42 +2000,92 @@ index 00000000000..4bad8fa77e1
 +
 +#include "nvenc_drv.h"
 +
-+#define NOUVEAU_NVENC_H264_PICTURE_RESERVED_BYTES 1024u
++/* Class 0x90b7 (GK104 NVENC) pushbuffer methods */
++#define NV90B7_SET_APPLICATION_ID                0x00000200u
++#define NV90B7_SEMAPHORE_A                       0x00000240u
++#define NV90B7_SEMAPHORE_B                       0x00000244u
++#define NV90B7_SEMAPHORE_C                       0x00000248u
++#define NV90B7_EXECUTE                           0x00000300u
++#define NV90B7_SEMAPHORE_D                       0x00000304u
++#define NV90B7_SET_IN_REF_PIC(i)                 (0x00000400u + (uint32_t)(i) * 4u)
++#define NV90B7_SET_CONTROL_PARAMS                0x00000700u
++#define NV90B7_SET_PICTURE_INDEX                 0x00000704u
++#define NV90B7_SET_RC_STAT                       0x0000070cu
++#define NV90B7_SET_IN_DRV_PIC_SETUP              0x00000710u
++#define NV90B7_SET_OUT_ENC_STATUS                0x00000718u
++#define NV90B7_SET_OUT_BITSTREAM                 0x0000071cu
++#define NV90B7_SET_IOHISTORY                     0x00000720u
++#define NV90B7_SET_RC_DATA                       0x00000724u
++#define NV90B7_SET_IN_COLOC_DATA                 0x00000728u
++#define NV90B7_SET_OUT_COLOC_DATA                0x0000072cu
++#define NV90B7_SET_OUT_REF_PIC                   0x00000730u
++#define NV90B7_SET_IN_CUR_PIC                    0x00000734u
++#define NV90B7_SET_IN_MEPRED_DATA                0x00000738u
++#define NV90B7_SET_OUT_MEPRED_DATA               0x0000073cu
++
++/* Control params bitfields observed on GK104 class 0x90b7 */
++#define NV90B7_CONTROL_PARAMS_CODEC_H264         0x00000003u
++#define NV90B7_CONTROL_PARAMS_FORCE_OUT_PIC      0x00000100u
++#define NV90B7_CONTROL_PARAMS_FORCE_OUT_COL      0x00000200u
++#define NV90B7_CONTROL_PARAMS_GPTIMER_ON         0x00001000u
++
++#define NOUVEAU_NVENC_H264_PICTURE_RESERVED_BYTES 512u
 +
 +struct nouveau_nvenc_h264_config {
-+   nvenc_h264_drv_pic_setup_s picture;
-+   uint8_t picture_padding[NOUVEAU_NVENC_H264_PICTURE_RESERVED_BYTES -
-+                           sizeof(nvenc_h264_drv_pic_setup_s)];
-+   _Alignas(64) nvenc_h264_slice_control_s slice;
-+   _Alignas(64) nvenc_h264_me_control_s me;
-+   _Alignas(64) nvenc_h264_md_control_s md;
-+   _Alignas(64) nvenc_h264_quant_control_s quant;
++   /* 0x000..0x1ff: driver picture setup */
++   union {
++      nvenc_h264_drv_pic_setup_s picture;
++      uint32_t picture_words[NOUVEAU_NVENC_H264_PICTURE_RESERVED_BYTES / 4u];
++   };
++   /* 0x200..0x2ff: ME control */
++   union {
++      nvenc_h264_me_control_s me;
++      uint32_t me_words[64];
++   };
++   /* 0x300..0x3ff: MD control */
++   union {
++      nvenc_h264_md_control_s md;
++      uint32_t md_words[64];
++   };
++   /* 0x400..0x4ff: Quantization control */
++   union {
++      nvenc_h264_quant_control_s quant;
++      uint32_t quant_words[64];
++   };
++   /* 0x500..0x57f: Slice control */
++   nvenc_h264_slice_control_s slice;
++   /* 0x580..: Prediction weights */
 +   _Alignas(64) nvenc_pred_weight_table_s weights;
 +};
 +
 +unsigned nouveau_nvenc_h264_level(unsigned width, unsigned height,
 +                                  unsigned frame_rate_num, unsigned frame_rate_den);
++void nouveau_nvenc_h264_fill_surf_cfg(nvenc_h264_surface_cfg_s *cfg,
++                                      unsigned width, unsigned height,
++                                      unsigned pitch, bool tiled_16x16,
++                                      unsigned block_height,
++                                      uint32_t chroma_offset);
 +bool nouveau_nvenc_h264_idr_config(struct nouveau_nvenc_h264_config *config,
 +                                  unsigned width, unsigned height, unsigned qp,
 +                                  unsigned bitstream_bytes, unsigned history_bytes,
 +                                  bool force_ipcm);
++void nouveau_nvenc_h264_set_picture_type(struct nouveau_nvenc_h264_config *config,
++                                         bool idr, uint32_t frame_num,
++                                         uint32_t idr_pic_id);
 +bool nouveau_nvenc_h264_idr_feedback(const nvenc_pic_stat_s *feedback,
 +                                    bool completion_signalled, uint32_t picture_index,
 +                                    unsigned bitstream_bytes, unsigned *output_bytes);
 +bool nouveau_nvenc_h264_idr_headers(const struct nouveau_nvenc_h264_config *config,
 +                                   uint8_t *data, size_t capacity, size_t *size);
++bool nouveau_nvenc_h264_idr_headers_crop(
++   const struct nouveau_nvenc_h264_config *config, unsigned visible_width,
++   unsigned visible_height, uint8_t *data, size_t capacity, size_t *size);
 +
 +#endif
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h.license b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h.license
-new file mode 100644
-index 00000000000..59d7f405ba7
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.h.license
 @@ -0,0 +1 @@
 +SPDX-License-Identifier: MIT
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_rc.c b/src/gallium/drivers/nouveau/nouveau_nvenc_rc.c
-new file mode 100644
-index 00000000000..052b32f791f
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_rc.c
 @@ -0,0 +1,77 @@
@@ -2104,9 +2166,6 @@ index 00000000000..052b32f791f
 +      clamp_int((int)lround(step), -NVENC_RC_MAX_STEP, NVENC_RC_MAX_STEP);
 +   rc->qp = clamp_int(rc->qp + delta, rc->min_qp, rc->max_qp);
 +}
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_rc.h b/src/gallium/drivers/nouveau/nouveau_nvenc_rc.h
-new file mode 100644
-index 00000000000..473e6b32954
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_rc.h
 @@ -0,0 +1,34 @@
@@ -2144,74 +2203,116 @@ index 00000000000..473e6b32954
 +void nvenc_rc_update(struct nvenc_rc *rc, unsigned frame_bytes);
 +
 +#endif
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_tables.c b/src/gallium/drivers/nouveau/nouveau_nvenc_tables.c
-new file mode 100644
-index 00000000000..0e7cf29ea68
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_tables.c
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,107 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
-+ * libnvcuvid.so.615.78.08 SHA-256
-+ * 6a3595cd70645bf07cf4af5a91d709d1a91bc940dd8cb0a82868ca8be0967a5e
++ * GK104 class 0x90b7 ME/MD/Quant tables verified from hardware trace (390.157).
 + */
++#include <string.h>
++
++#include "nouveau_nvenc_h264.h"
 +#include "nouveau_nvenc_tables.h"
-+const struct nvenc_overlay_run nvenc_overlay_runs[] = {
-+	{ 0x20, 1, (const unsigned char[]){0x02} },
-+	{ 0x60, 1, (const unsigned char[]){0x02} },
-+	{ 0xb8, 1, (const unsigned char[]){0x40} },
-+	{ 0xba, 1, (const unsigned char[]){0x01} },
-+	{ 0x19e, 1, (const unsigned char[]){0x00} },
-+	{ 0x1a8, 1, (const unsigned char[]){0x9c} },
-+	{ 0x1ae, 1, (const unsigned char[]){0x00} },
-+	{ 0x1c3, 1, (const unsigned char[]){0x00} },
-+	{ 0x1c6, 1, (const unsigned char[]){0x00} },
-+	{ 0x1cb, 2, (const unsigned char[]){0x02,0x08} },
-+	{ 0x1ce, 2, (const unsigned char[]){0xe8,0x03} },
-+	{ 0x1d6, 1, (const unsigned char[]){0x40} },
-+	{ 0x1fc, 1, (const unsigned char[]){0x00} },
-+	{ 0x40b, 1, (const unsigned char[]){0x02} },
-+	{ 0x480, 3, (const unsigned char[]){0x02,0x40,0x07} },
-+	{ 0x48c, 4, (const unsigned char[]){0xac,0x26,0xa0,0x29} },
-+	{ 0x497, 3, (const unsigned char[]){0xa2,0xb6,0x01} },
-+	{ 0x4ad, 5, (const unsigned char[]){0x0c,0x0c,0xff,0x0c,0x0c} },
-+	{ 0x4b4, 1, (const unsigned char[]){0x01} },
-+	{ 0x4b9, 4, (const unsigned char[]){0x0c,0x1e,0x1e,0x0c} },
-+	{ 0x4c0, 1, (const unsigned char[]){0x03} },
-+	{ 0x4c5, 5, (const unsigned char[]){0x0c,0x0c,0xff,0x0c,0x0c} },
-+	{ 0x4cc, 1, (const unsigned char[]){0x01} },
-+	{ 0x4d1, 4, (const unsigned char[]){0x0c,0x1e,0x1e,0x0c} },
-+	{ 0x4d8, 1, (const unsigned char[]){0x03} },
-+	{ 0x4dd, 5, (const unsigned char[]){0x0c,0x0c,0xff,0x0c,0x0c} },
-+	{ 0x4e4, 1, (const unsigned char[]){0x01} },
-+	{ 0x4e9, 5, (const unsigned char[]){0x0c,0x0c,0xff,0x0c,0x0c} },
-+	{ 0x4f0, 1, (const unsigned char[]){0x01} },
-+	{ 0x4f5, 4, (const unsigned char[]){0x0c,0x1e,0x1e,0x0c} },
-+	{ 0x4fc, 1, (const unsigned char[]){0x03} },
-+	{ 0x512, 6, (const unsigned char[]){0x8c,0x08,0x49,0x56,0x1e,0x06} },
-+	{ 0x544, 2, (const unsigned char[]){0x00,0x00} },
-+	{ 0x547, 5, (const unsigned char[]){0x43,0x0f,0x0f,0x0f,0x08} },
-+	{ 0x54e, 9, (const unsigned char[]){0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x02} },
-+	{ 0x558, 8, (const unsigned char[]){0xfe,0xff,0xfc,0xff,0xfe,0xff,0xff,0xff} },
-+	{ 0x564, 1, (const unsigned char[]){0x20} },
-+	{ 0x566, 1, (const unsigned char[]){0x03} },
-+	{ 0x568, 1, (const unsigned char[]){0x02} },
-+	{ 0x56c, 1, (const unsigned char[]){0x09} },
-+	{ 0x56e, 1, (const unsigned char[]){0x13} },
-+	{ 0x572, 6, (const unsigned char[]){0xff,0xff,0xff,0xff,0xe2,0xbc} },
-+	{ 0x57a, 4, (const unsigned char[]){0x89,0x88,0x19,0x01} },
-+	{ 0x5c0, 7, (const unsigned char[]){0x6b,0x05,0xff,0xaa,0xaa,0xff,0x0f} },
-+	{ 0x5c8, 3, (const unsigned char[]){0x0f,0x0f,0x0f} },
-+	{ 0x5d0, 14, (const unsigned char[]){0xff,0x03,0x6e,0x03,0x34,0x03,0xaa,0x02,0x6e,0x03,0x34,0x03,0xaa,0x02} },
-+	{ 0x5df, 5, (const unsigned char[]){0x02,0x34,0x03,0xaa,0x02} },
-+	{ 0x5e5, 5, (const unsigned char[]){0x02,0x9a,0x01,0xaa,0x02} },
-+	{ 0x5eb, 105, (const unsigned char[]){0x02,0x9a,0x01,0x9a,0x01,0xaa,0x02,0x4a,0x02,0x22,0x02,0xc8,0x01,0x4a,0x02,0x22,0x02,0xc8,0x01,0x56,0x01,0x22,0x02,0xc8,0x01,0x56,0x01,0x24,0x01,0xc8,0x01,0x56,0x01,0x24,0x01,0x12,0x01,0xaa,0x02,0x56,0x01,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0xaa,0x02,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01,0x56,0x01} },
++
++/* Default ME control dwords at offset 0x200 */
++static const uint32_t nvenc_90b7_me_base[19] = {
++   [0x00 / 4] = 0x00074002u,
++   [0x04 / 4] = 0x08004001u,
++   [0x08 / 4] = 0x07ff1fffu,
++   [0x0c / 4] = 0x28000000u,
++   [0x14 / 4] = 0xa0000000u,
++   [0x2c / 4] = 0x1c1c0000u,
++   [0x30 / 4] = 0x0000001cu,
 +};
-+const unsigned nvenc_overlay_run_count = 49;
-diff --git a/src/gallium/drivers/nouveau/nouveau_nvenc_tables.h b/src/gallium/drivers/nouveau/nouveau_nvenc_tables.h
-new file mode 100644
-index 00000000000..2674b5407a6
++
++/* Default MD control dwords at offset 0x300 */
++static const uint32_t nvenc_90b7_md_base[15] = {
++   [0x04 / 4] = 0x03fc01ffu,
++   [0x08 / 4] = 0x0800000fu,
++   [0x0c / 4] = 0xffff0000u,
++   [0x10 / 4] = 0xffffffffu,
++   [0x14 / 4] = 0x00020000u,
++   [0x18 / 4] = 0xfffe0000u,
++   [0x1c / 4] = 0xffffffffu,
++   [0x24 / 4] = 0x00030020u,
++   [0x28 / 4] = 0x00000002u,
++   [0x2c / 4] = 0x00130009u,
++   [0x30 / 4] = 0xffff0000u,
++   [0x34 / 4] = 0x3ceaffffu,
++   [0x38 / 4] = 0x0000fff3u,
++};
++
++/* Default quantization control dwords at offset 0x400 */
++static const uint32_t nvenc_90b7_quant_base[37] = {
++   [0x00 / 4] = 0xaaff056bu,
++   [0x04 / 4] = 0x000fffaau,
++   [0x08 / 4] = 0x02020302u,
++   [0x10 / 4] = 0x036e03ffu,
++   [0x14 / 4] = 0x02aa0334u,
++   [0x18 / 4] = 0x0334036eu,
++   [0x1c / 4] = 0x020002aau,
++   [0x20 / 4] = 0x02aa0334u,
++   [0x24 / 4] = 0x019a0200u,
++   [0x28 / 4] = 0x020002aau,
++   [0x2c / 4] = 0x019a019au,
++   [0x30 / 4] = 0x024a02aau,
++   [0x34 / 4] = 0x01c80222u,
++   [0x38 / 4] = 0x0222024au,
++   [0x3c / 4] = 0x015601c8u,
++   [0x40 / 4] = 0x01c80222u,
++   [0x44 / 4] = 0x01240156u,
++   [0x48 / 4] = 0x015601c8u,
++   [0x4c / 4] = 0x01120124u,
++   [0x50 / 4] = 0x015602aau,
++   [0x54 / 4] = 0x02aa02aau,
++   [0x58 / 4] = 0x02aa02aau,
++   [0x5c / 4] = 0x02aa02aau,
++   [0x60 / 4] = 0x02aa02aau,
++   [0x64 / 4] = 0x02aa02aau,
++   [0x68 / 4] = 0x02aa02aau,
++   [0x6c / 4] = 0x02aa02aau,
++   [0x70 / 4] = 0x02aa02aau,
++   [0x74 / 4] = 0x01560156u,
++   [0x78 / 4] = 0x01560156u,
++   [0x7c / 4] = 0x01560156u,
++   [0x80 / 4] = 0x01560156u,
++   [0x84 / 4] = 0x01560156u,
++   [0x88 / 4] = 0x01560156u,
++   [0x8c / 4] = 0x01560156u,
++   [0x90 / 4] = 0x01560156u,
++};
++
++void
++nouveau_nvenc_90b7_apply_defaults(struct nouveau_nvenc_h264_config *config,
++                                  bool idr)
++{
++   memset(config->me_words, 0, sizeof(config->me_words));
++   memcpy(config->me_words, nvenc_90b7_me_base, sizeof(nvenc_90b7_me_base));
++
++   memset(config->md_words, 0, sizeof(config->md_words));
++   memcpy(config->md_words, nvenc_90b7_md_base, sizeof(nvenc_90b7_md_base));
++
++   memset(config->quant_words, 0, sizeof(config->quant_words));
++   memcpy(config->quant_words, nvenc_90b7_quant_base,
++          sizeof(nvenc_90b7_quant_base));
++
++   if (!idr) {
++      /* Enable spatial/temporal/coloc ME hints and P-frame MD masks */
++      config->me_words[0x0c / 4] = 0x29202689u;
++      config->me_words[0x2c / 4] = 0x1e1e0c00u;
++      config->me_words[0x30 / 4] = 0x0000000cu;
++      config->me_words[0x34 / 4] = 0x00000003u;
++      config->me_words[0x38 / 4] = 0x0c0c0000u;
++      config->me_words[0x40 / 4] = 0x00000003u;
++      config->me_words[0x44 / 4] = 0x1c1c0000u;
++      config->me_words[0x48 / 4] = 0x0000001cu;
++
++      config->md_words[0x10 / 4] = 0xfffeffffu;
++      config->md_words[0x18 / 4] = 0xfffeffffu;
++   }
++}
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_tables.h
 @@ -0,0 +1,16 @@
@@ -2222,20 +2323,18 @@ index 00000000000..2674b5407a6
 +#ifndef NOUVEAU_NVENC_TABLES_H
 +#define NOUVEAU_NVENC_TABLES_H
 +
-+struct nvenc_overlay_run {
-+   unsigned offset, length;
-+   const unsigned char *bytes;
-+};
++#include <stdbool.h>
++#include <stdint.h>
 +
-+extern const struct nvenc_overlay_run nvenc_overlay_runs[];
-+extern const unsigned nvenc_overlay_run_count;
++struct nouveau_nvenc_h264_config;
++
++void nouveau_nvenc_90b7_apply_defaults(struct nouveau_nvenc_h264_config *config,
++                                       bool idr);
 +
 +#endif
-diff --git a/src/gallium/frontends/va/config.c b/src/gallium/frontends/va/config.c
-index c4572bd2c07..9fd5d1da0eb 100644
 --- a/src/gallium/frontends/va/config.c
 +++ b/src/gallium/frontends/va/config.c
-@@ -301,8 +301,18 @@ vlVaGetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint en
+@@ -301,8 +301,18 @@
              int supports_qvbr = pscreen->get_video_param(pscreen, ProfileToPipe(profile),
                                               PIPE_VIDEO_ENTRYPOINT_ENCODE,
                                               PIPE_VIDEO_CAP_ENC_RATE_CONTROL_QVBR);
@@ -2256,7 +2355,7 @@ index c4572bd2c07..9fd5d1da0eb 100644
           } break;
           case VAConfigAttribEncRateControlExt:
              value = pscreen->get_video_param(pscreen, ProfileToPipe(profile),
-@@ -314,8 +324,11 @@ vlVaGetConfigAttributes(VADriverContextP ctx, VAProfile profile, VAEntrypoint en
+@@ -314,8 +324,11 @@
                 value |= (1 << 8);   /* temporal_layer_bitrate_control_flag */
              }
              break;
@@ -2270,11 +2369,9 @@ index c4572bd2c07..9fd5d1da0eb 100644
              if ((u_reduce_video_profile(ProfileToPipe(profile)) == PIPE_VIDEO_FORMAT_MPEG4_AVC))
                 value |= ENC_PACKED_HEADERS_H264;
              else if ((u_reduce_video_profile(ProfileToPipe(profile)) == PIPE_VIDEO_FORMAT_HEVC))
-diff --git a/src/gallium/include/pipe/p_video_enums.h b/src/gallium/include/pipe/p_video_enums.h
-index 021064eeea7..4fa3aec67e3 100644
 --- a/src/gallium/include/pipe/p_video_enums.h
 +++ b/src/gallium/include/pipe/p_video_enums.h
-@@ -258,6 +258,8 @@ enum pipe_video_cap
+@@ -260,6 +260,8 @@
      * picture can be read directly.
      */
     PIPE_VIDEO_CAP_ENC_READABLE_RECONSTRUCTED_PICTURE = 69,
@@ -2283,14 +2380,16 @@ index 021064eeea7..4fa3aec67e3 100644
  };
  
  enum pipe_video_h264_enc_dbk_filter_mode_flags
-diff --git a/src/nouveau/drm/nvif/class.h b/src/nouveau/drm/nvif/class.h
 --- a/src/nouveau/drm/nvif/class.h
 +++ b/src/nouveau/drm/nvif/class.h
-@@ -48,2 +48,3 @@
+@@ -46,6 +46,7 @@
+ #define GT206_DISP                                    /* cl5070.h */ 0x00008870
+ #define GF110_DISP                                    /* cl5070.h */ 0x00009070
  #define GK104_DISP                                    /* cl5070.h */ 0x00009170
 +#define GK104_NVENC                                                0x000090b7
  #define GK110_DISP                                    /* cl5070.h */ 0x00009270
-diff --git a/src/gallium/drivers/nouveau/nouveau_vp3_video.c b/src/gallium/drivers/nouveau/nouveau_vp3_video.c
+ #define GM107_DISP                                    /* cl5070.h */ 0x00009470
+ #define GM204_DISP                                    /* cl5070.h */ 0x00009570
 --- a/src/gallium/drivers/nouveau/nouveau_vp3_video.c
 +++ b/src/gallium/drivers/nouveau/nouveau_vp3_video.c
 @@ -31,6 +31,7 @@
@@ -2301,12 +2400,15 @@ diff --git a/src/gallium/drivers/nouveau/nouveau_vp3_video.c b/src/gallium/drive
  
  #include "util/u_video.h"
  #include "util/format/u_format.h"
-@@ -504,2 +505,4 @@
+@@ -501,6 +502,8 @@
+                                    enum pipe_video_entrypoint entrypoint,
+                                    enum pipe_video_cap param)
  {
 +   if (entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE)
 +      return nouveau_nvenc_param(nouveau_screen(pscreen), profile, param);
     const int chipset = nouveau_screen(pscreen)->device->chipset;
-diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_video.c b/src/gallium/drivers/nouveau/nvc0/nvc0_video.c
+    /* Feature Set B = vp3, C = vp4, D = vp5 */
+    const bool vp3 = chipset < 0xa3 || chipset == 0xaa || chipset == 0xac;
 --- a/src/gallium/drivers/nouveau/nvc0/nvc0_video.c
 +++ b/src/gallium/drivers/nouveau/nvc0/nvc0_video.c
 @@ -21,6 +21,7 @@
@@ -2317,8 +2419,12 @@ diff --git a/src/gallium/drivers/nouveau/nvc0/nvc0_video.c b/src/gallium/drivers
  
  #include "util/u_sampler.h"
  #include "util/format/u_format.h"
-@@ -96,2 +97,4 @@
+@@ -95,6 +96,8 @@
+ nvc0_create_decoder(struct pipe_context *context,
+                     const struct pipe_video_codec *templ)
  {
 +   if (templ->entrypoint == PIPE_VIDEO_ENTRYPOINT_ENCODE)
 +      return nouveau_nvenc_create(context, templ);
     struct nvc0_context *nvc0 = nvc0_context(context);
+    struct nouveau_screen *screen = &nvc0->screen->base;
+    struct nouveau_vp3_decoder *dec;
