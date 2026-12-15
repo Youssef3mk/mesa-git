@@ -1,0 +1,194 @@
+--- a/src/gallium/drivers/nouveau/nv50/nv50_miptree.c
++++ b/src/gallium/drivers/nouveau/nv50/nv50_miptree.c
+@@ -171,6 +171,7 @@
+    NOUVEAU_DRV_STAT(nouveau_screen(pscreen), tex_obj_current_bytes,
+                     -(uint64_t)mt->total_size);
+ 
++   pipe_resource_reference(&mt->base.base.next, NULL);
+    FREE(mt);
+ }
+ 
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_resource.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_resource.c
+@@ -2,6 +2,7 @@
+ 
+ #include "pipe/p_context.h"
+ #include "util/format/u_format.h"
++#include "util/u_resource.h"
+ #include "nvc0/nvc0_resource.h"
+ #include "nouveau_context.h"
+ #include "nouveau_screen.h"
+@@ -173,6 +174,60 @@
+    pcontext->invalidate_resource = nv50_invalidate_resource;
+ }
+ 
++static bool
++nvc0_resource_get_param(struct pipe_screen *pscreen,
++                        struct pipe_context *pctx,
++                        struct pipe_resource *pres,
++                        unsigned plane, unsigned layer, unsigned level,
++                        enum pipe_resource_param param,
++                        unsigned usage, uint64_t *value)
++{
++   struct pipe_resource *res = util_resource_at_index(pres, plane);
++   if (!res || res->target == PIPE_BUFFER)
++      return false;
++
++   struct nv50_miptree *mt = nv50_miptree(res);
++   struct winsys_handle whandle;
++
++   switch (param) {
++   case PIPE_RESOURCE_PARAM_NPLANES:
++      *value = util_resource_num(pres);
++      return true;
++   case PIPE_RESOURCE_PARAM_STRIDE:
++      *value = mt->level[level].pitch;
++      return true;
++   case PIPE_RESOURCE_PARAM_OFFSET:
++      *value = mt->level[level].offset;
++      return true;
++   case PIPE_RESOURCE_PARAM_MODIFIER: {
++      uint64_t mod = nvc0_miptree_get_modifier(pscreen, mt);
++      if (mod == DRM_FORMAT_MOD_INVALID)
++         return false;
++      *value = mod;
++      return true;
++   }
++   case PIPE_RESOURCE_PARAM_DISJOINT_PLANES:
++      *value = util_resource_num(pres) > 1 ? 1 : 0;
++      return true;
++   case PIPE_RESOURCE_PARAM_HANDLE_TYPE_KMS:
++   case PIPE_RESOURCE_PARAM_HANDLE_TYPE_SHARED:
++   case PIPE_RESOURCE_PARAM_HANDLE_TYPE_FD:
++      memset(&whandle, 0, sizeof(whandle));
++      if (param == PIPE_RESOURCE_PARAM_HANDLE_TYPE_KMS)
++         whandle.type = WINSYS_HANDLE_TYPE_KMS;
++      else if (param == PIPE_RESOURCE_PARAM_HANDLE_TYPE_SHARED)
++         whandle.type = WINSYS_HANDLE_TYPE_SHARED;
++      else
++         whandle.type = WINSYS_HANDLE_TYPE_FD;
++      if (!nvc0_miptree_get_handle(pscreen, pctx, res, &whandle, usage))
++         return false;
++      *value = whandle.handle;
++      return true;
++   default:
++      return false;
++   }
++}
++
+ void
+ nvc0_screen_init_resource_functions(struct pipe_screen *pscreen)
+ {
+@@ -182,6 +237,7 @@
+    pscreen->is_dmabuf_modifier_supported = nvc0_is_dmabuf_modifier_supported;
+    pscreen->resource_from_handle = nvc0_resource_from_handle;
+    pscreen->resource_get_handle = nvc0_miptree_get_handle;
++   pscreen->resource_get_param = nvc0_resource_get_param;
+    pscreen->resource_destroy = nvc0_resource_destroy;
+    pscreen->resource_from_user_memory = nvc0_resource_from_user_memory;
+ 
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -939,10 +939,19 @@
+        height > pscreen->caps.max_texture_2d_size)
+       return NULL;
+ 
++   bool yuv_multiplane = false;
+    pipe_format = dri2_get_create_format(screen, map->pipe_format, &tex_usage);
+ 
+-   if (!tex_usage)
+-      return NULL;
++   if (!tex_usage) {
++      if (map->dri_fourcc == DRM_FORMAT_NV12 &&
++          dri2_yuv_dma_buf_supported(screen, map) &&
++          pscreen->resource_get_param) {
++         yuv_multiplane = true;
++         tex_usage = PIPE_BIND_SAMPLER_VIEW;
++      } else {
++         return NULL;
++      }
++   }
+ 
+    if (use & __DRI_IMAGE_USE_SCANOUT)
+       tex_usage |= PIPE_BIND_SCANOUT;
+@@ -974,19 +983,53 @@
+    templ.depth0 = 1;
+    templ.array_size = 1;
+ 
+-   if (modifiers)
+-      img->texture =
+-         screen->base.screen
+-            ->resource_create_with_modifiers(screen->base.screen,
+-                                             &templ,
+-                                             modifiers,
+-                                             count);
+-   else
+-      img->texture =
+-         screen->base.screen->resource_create(screen->base.screen, &templ);
+-   if (!img->texture) {
+-      FREE(img);
+-      return NULL;
++   if (yuv_multiplane) {
++      struct pipe_resource *plane0, *plane1;
++      templ.format = util_format_get_plane_format(pipe_format, 0);
++      if (modifiers)
++         plane0 = pscreen->resource_create_with_modifiers(pscreen, &templ,
++                                                          modifiers, count);
++      else
++         plane0 = pscreen->resource_create(pscreen, &templ);
++      if (!plane0) {
++         FREE(img);
++         return NULL;
++      }
++
++      templ.format = util_format_get_plane_format(pipe_format, 1);
++      templ.width0 = DIV_ROUND_UP(width, 1 << map->planes[1].width_shift);
++      templ.height0 = DIV_ROUND_UP(height, 1 << map->planes[1].height_shift);
++      uint64_t plane0_mod = DRM_FORMAT_MOD_INVALID;
++      if (modifiers &&
++          pscreen->resource_get_param(pscreen, NULL, plane0, 0, 0, 0,
++                                      PIPE_RESOURCE_PARAM_MODIFIER, 0,
++                                      &plane0_mod))
++         plane1 = pscreen->resource_create_with_modifiers(pscreen, &templ,
++                                                          &plane0_mod, 1);
++      else
++         plane1 = pscreen->resource_create(pscreen, &templ);
++      if (!plane1) {
++         pipe_resource_reference(&plane0, NULL);
++         FREE(img);
++         return NULL;
++      }
++      plane0->next = plane1;
++      img->texture = plane0;
++   } else {
++      if (modifiers)
++         img->texture =
++            screen->base.screen
++               ->resource_create_with_modifiers(screen->base.screen,
++                                                &templ,
++                                                modifiers,
++                                                count);
++      else
++         img->texture =
++            screen->base.screen->resource_create(screen->base.screen, &templ);
++      if (!img->texture) {
++         FREE(img);
++         return NULL;
++      }
+    }
+ 
+    img->level = 0;
+@@ -1323,7 +1366,12 @@
+ 
+    dri2_get_create_format(screen, map->pipe_format, &tex_usage);
+ 
+-   return tex_usage != 0;
++   if (tex_usage != 0)
++      return true;
++
++   return map->dri_fourcc == DRM_FORMAT_NV12 &&
++          dri2_yuv_dma_buf_supported(screen, map) &&
++          screen->base.screen->resource_get_param != NULL;
+ }
+ 
+ bool
