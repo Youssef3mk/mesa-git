@@ -766,7 +766,7 @@
 +#endif
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
-@@ -0,0 +1,894 @@
+@@ -0,0 +1,922 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
@@ -776,6 +776,7 @@
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <pthread.h>
++#include <stdatomic.h>
 +#include <stdbool.h>
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -858,6 +859,11 @@
 +};
 +
 +DEBUG_GET_ONCE_NUM_OPTION(nvenc_fault_frame, "NOUVEAU_NVENC_FAULT_FRAME", 0)
++
++/* NVIF engine objects are tracked per DRM file by the kernel. Reusing a
++ * handle while an earlier object is still alive (or was never deleted) makes
++ * every subsequent encoder fail to initialize with -EEXIST. */
++static atomic_uint nvenc_object_seq;
 +
 +static uint32_t
 +slot_domain(unsigned index)
@@ -1062,24 +1068,30 @@
 +      return ret;
 +   }
 +   s->allocated = true;
-+   const uint32_t handle = 0xbeefb7u + s->generation;
-+   struct {
-+      struct nvif_ioctl_v0 ioctl;
-+      struct nvif_ioctl_new_v0 object;
-+   } object = {
-+      .ioctl = {.route = 0xff,
-+                .token = s->channel.channel,
-+                .type = NVIF_IOCTL_V0_NEW},
-+      .object = {.handle = handle,
-+                 .object = handle,
-+                 .oclass = GK104_NVENC,
-+                 .route = NVIF_IOCTL_V0_ROUTE_NVIF,
-+                 .token = handle},
-+   };
-+   ret = drmCommandWrite(s->fd, DRM_NOUVEAU_NVIF, &object, sizeof(object));
-+   if (!ret)
-+      s->object_handle = handle;
-+   else
++   s->object_handle = 0;
++   unsigned attempt = 0;
++   do {
++      const uint32_t handle =
++         0xbeefb700u +
++         atomic_fetch_add_explicit(&nvenc_object_seq, 1, memory_order_relaxed);
++      struct {
++         struct nvif_ioctl_v0 ioctl;
++         struct nvif_ioctl_new_v0 object;
++      } object = {
++         .ioctl = {.route = 0xff,
++                   .token = s->channel.channel,
++                   .type = NVIF_IOCTL_V0_NEW},
++         .object = {.handle = handle,
++                    .object = handle,
++                    .oclass = GK104_NVENC,
++                    .route = NVIF_IOCTL_V0_ROUTE_NVIF,
++                    .token = handle},
++      };
++      ret = drmCommandWrite(s->fd, DRM_NOUVEAU_NVIF, &object, sizeof(object));
++      if (!ret)
++         s->object_handle = handle;
++   } while (ret == -EEXIST && ++attempt < 16);
++   if (ret)
 +      mesa_loge("NVENC class 0x90b7 object creation failed: %d", ret);
 +   return ret;
 +}
@@ -1089,6 +1101,22 @@
 +{
 +   if (!s->allocated)
 +      return 0;
++   if (s->object_handle) {
++      struct {
++         struct nvif_ioctl_v0 ioctl;
++         struct nvif_ioctl_del del;
++      } args = {
++         .ioctl = {.object = s->object_handle,
++                   .owner = NVIF_IOCTL_V0_OWNER_ANY,
++                   .route = NVIF_IOCTL_V0_ROUTE_NVIF,
++                   .type = NVIF_IOCTL_V0_DEL},
++      };
++      int del_ret =
++         drmCommandWrite(s->fd, DRM_NOUVEAU_NVIF, &args, sizeof(args));
++      if (del_ret)
++         mesa_loge("NVENC class 0x90b7 object deletion failed: %d", del_ret);
++      s->object_handle = 0;
++   }
 +   struct drm_nouveau_channel_free request = {.channel = s->channel.channel};
 +   int ret = drmCommandWrite(s->fd, DRM_NOUVEAU_CHANNEL_FREE, &request,
 +                             sizeof(request));
