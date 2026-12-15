@@ -48,7 +48,7 @@
      dep_libdrm,
 --- /dev/null
 +++ b/src/gallium/drivers/nouveau/nouveau_nvenc.c
-@@ -0,0 +1,674 @@
+@@ -0,0 +1,699 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + * NVIDIA-DERIVED: private local use only, not for redistribution/upstream.
@@ -56,6 +56,7 @@
 +#define MESA_LOG_TAG "nouveau-nvenc"
 +
 +#include <errno.h>
++#include <math.h>
 +#include <sys/stat.h>
 +#include <sys/sysmacros.h>
 +#include <unistd.h>
@@ -202,6 +203,25 @@
 +   free(codec);
 +}
 +
++static unsigned
++default_rc_initial_qp(unsigned width, unsigned height, unsigned target_bps,
++                      unsigned frame_rate_num, unsigned frame_rate_den)
++{
++   if (!frame_rate_num || !frame_rate_den) {
++      frame_rate_num = 30;
++      frame_rate_den = 1;
++   }
++   const double pixels =
++      (double)(width ? width : 1920) * (height ? height : 1080);
++   const double target_bits =
++      (double)target_bps * frame_rate_den / frame_rate_num;
++   const double bpp = target_bits / pixels;
++   if (bpp <= 0.0)
++      return 22;
++   const int qp = (int)lround(17.0 - 4.0 * log2(bpp / 0.15));
++   return (unsigned)CLAMP(qp, 14, 34);
++}
++
 +static void
 +begin_frame(struct pipe_video_codec *base, struct pipe_video_buffer *target,
 +            struct pipe_picture_desc *picture)
@@ -269,7 +289,12 @@
 +                       rate->target_bitrate, rate->peak_bitrate,
 +                       rate->frame_rate_num, rate->frame_rate_den,
 +                       rate->vbv_buffer_size, min_qp, max_qp,
-+                       codec->qp ? codec->qp : 30);
++                       codec->qp
++                          ? codec->qp
++                          : default_rc_initial_qp(base->width, base->height,
++                                                  rate->target_bitrate,
++                                                  rate->frame_rate_num,
++                                                  rate->frame_rate_den));
 +         codec->rc_method = rate->rate_ctrl_method;
 +         codec->rc_target = rate->target_bitrate;
 +         codec->rc_peak = rate->peak_bitrate;
@@ -1778,7 +1803,7 @@
 +
 +   config.slice.disable_deblocking_filter_idc = 0;
 +   config.slice.force_intra = 0;
-+   config.slice.qp_slice_min = 15;
++   config.slice.qp_slice_min = 0;
 +   config.slice.qp_slice_max = 51;
 +
 +   *output = config;
