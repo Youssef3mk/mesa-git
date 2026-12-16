@@ -127,6 +127,7 @@ BuildRequires:  llvm-devel >= 7.0.0
 BuildRequires:  clang
 BuildRequires:  clang-devel
 BuildRequires:  spirv-llvm-translator
+BuildRequires:  spirv-llvm-translator-tools
 BuildRequires:  pkgconfig(libclc)
 BuildRequires:  pkgconfig(SPIRV-Tools)
 BuildRequires:  pkgconfig(LLVMSPIRVLib)
