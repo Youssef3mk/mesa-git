@@ -50,7 +50,7 @@
 Name:           mesa
 Summary:        Mesa graphics libraries (Custom build: i915, nvk, rusticl, nouveau, va)
 Version:        28.25
-Release:        0.26115.git%{shortcommit}%{?dist}
+Release:        0.26118.git%{shortcommit}%{?dist}
 
 License:        MIT AND BSD-3-Clause AND SGI-B-2.0
 URL:            http://www.mesa3d.org
@@ -285,9 +285,10 @@ ninja -C %{_builddir}/mesa-libclc-build %{?_smp_mflags}
 ninja -C %{_builddir}/mesa-libclc-build install
 
 export PKG_CONFIG_PATH="%{_builddir}/mesa-libclc-install/share/pkgconfig:%{_builddir}/mesa-libclc-install/%{_lib}/pkgconfig:${PKG_CONFIG_PATH}"
-echo "=== Checking libclc path ==="
-pkg-config --variable=datadir libclc
-pkg-config --modversion libclc
+echo "=== Checking mesa-libclc path ==="
+pkg-config --variable=libexecdir mesa-libclc
+pkg-config --modversion mesa-libclc
+ls -la %{_builddir}/mesa-libclc-install/share/mesa-clc/
 %endif
 
 export RUSTFLAGS="%build_rustflags"
