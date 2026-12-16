@@ -45,16 +45,20 @@
 
 %global commit 75f1cf64e0c793b5b29dea76f7442a3f542098eb
 %global shortcommit 75f1cf6
+%global libclc_branch llvm_22
 
 Name:           mesa
 Summary:        Mesa graphics libraries (Custom build: i915, nvk, rusticl, nouveau, va)
-Version:        28.24
-Release:        0.26113.git%{shortcommit}%{?dist}
+Version:        28.25
+Release:        0.26114.git%{shortcommit}%{?dist}
 
 License:        MIT AND BSD-3-Clause AND SGI-B-2.0
 URL:            http://www.mesa3d.org
 
 Source0:        https://gitlab.freedesktop.org/mesa/mesa/-/archive/%{commit}.tar.gz#/mesa-%{commit}.tar.gz
+%if 0%{?with_opencl}
+Source1:        https://gitlab.freedesktop.org/karolherbst/mesa-libclc/-/archive/%{libclc_branch}/mesa-libclc-%{libclc_branch}.tar.gz
+%endif
 
 Patch0:         va.patch
 Patch1:         vk.patch
@@ -63,9 +67,6 @@ Patch3:         0001-mesa-nouveau-gk104-nvenc-channel.patch
 Patch4:         0002-mesa-gk104-h264-encode.patch
 Patch5:         0003-mesa-nouveau-winsys-del-device.patch
 Patch6:         0004-mesa-nouveau-gbm-nv12-multiplane.patch
-
-
-
 
 BuildRequires:  meson >= 1.7.0
 BuildRequires:  gcc
@@ -97,7 +98,7 @@ BuildRequires:  pkgconfig(xxf86vm)
 BuildRequires:  pkgconfig(xcb)
 BuildRequires:  pkgconfig(x11-xcb)
 BuildRequires:  pkgconfig(xcb-dri2) >= 1.8
-BuildRequires:  pkgconfig(xcb-dri3)
+BuildRequires:  pkgconfig(xcb-dri3) >= 1.8
 BuildRequires:  pkgconfig(xcb-present)
 BuildRequires:  pkgconfig(xcb-sync)
 BuildRequires:  pkgconfig(xshmfence) >= 1.1
@@ -130,6 +131,7 @@ BuildRequires:  bindgen
 BuildRequires:  rust-packaging
 BuildRequires:  rustfmt
 BuildRequires:  cbindgen
+BuildRequires:  ninja-build
 BuildRequires:  (crate(paste/default) >= 1.0.14 with crate(paste/default) < 2)
 BuildRequires:  (crate(proc-macro2) >= 1.0.56 with crate(proc-macro2) < 2)
 BuildRequires:  (crate(quote) >= 1.0.25 with crate(quote) < 2)
@@ -263,8 +265,25 @@ NVIDIA NVK Vulkan driver and software rast driver.
 
 %prep
 %autosetup -n mesa-%{commit} -p1
+%if 0%{?with_opencl}
+%setup -q -T -D -b 1 -n mesa-%{commit}
+%endif
 
 %build
+%if 0%{?with_opencl}
+# Build patched mesa-libclc locally for Rusticl SPIR-V targets
+cmake -S %{_builddir}/mesa-libclc-%{libclc_branch} \
+      -B %{_builddir}/mesa-libclc-build \
+      -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=%{_builddir}/mesa-libclc-install \
+      -DLIBCLC_TARGETS_TO_BUILD="spirv-mesa3d-;spirv64-mesa3d-"
+ninja -C %{_builddir}/mesa-libclc-build %{?_smp_mflags}
+ninja -C %{_builddir}/mesa-libclc-build install
+
+export PKG_CONFIG_PATH="%{_builddir}/mesa-libclc-install/share/pkgconfig:%{_builddir}/mesa-libclc-install/%{_lib}/pkgconfig:${PKG_CONFIG_PATH}"
+%endif
+
 export RUSTFLAGS="%build_rustflags"
 
 %if 0%{?with_nvk}
@@ -399,7 +418,11 @@ ln -s libGLX_mesa.so.0 %{buildroot}%{_libdir}/libGLX_system.so.0
 %{_libdir}/dri/nouveau_dri.so
 %{_libdir}/dri/zink_dri.so
 %{_libdir}/dri/*_dri.so
+%if 0%{?with_va}
+%exclude %{_libdir}/dri/nouveau_drv_video.so
+%endif
 %{_libdir}/dri/*_drv_video.so
+
 %if 0%{?with_va}
 %files va-drivers
 %{_libdir}/dri/nouveau_drv_video.so
