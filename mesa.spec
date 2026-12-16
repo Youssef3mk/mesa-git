@@ -52,7 +52,7 @@
 
 Name:           mesa
 Summary:        Mesa graphics libraries (Custom build: i915, nvk, rusticl, nouveau, va)
-Version:        28.28
+Version:        28.29
 Release:        0.26118.git%{shortcommit}%{?dist}
 
 License:        MIT AND BSD-3-Clause AND SGI-B-2.0
@@ -71,6 +71,8 @@ Patch4:         0002-mesa-gk104-h264-encode.patch
 Patch5:         0003-mesa-nouveau-winsys-del-device.patch
 Patch6:         0004-mesa-nouveau-gbm-nv12-multiplane.patch
 Patch7:         0005-mesa-nouveau-nir-rusticl-compute-fixes.patch
+Patch8:         0006-mesa-nouveau-kepler-user-constbuf-upload.patch
+Patch9:         0007-mesa-nouveau-opencl-format-bindings.patch
 BuildRequires:  meson >= 1.7.0
 BuildRequires:  gcc
 BuildRequires:  gcc-c++
