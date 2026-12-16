@@ -47,11 +47,12 @@
 %global shortcommit 75f1cf6
 %global libclc_branch llvm_22
 
-%global libclc_staging %{_builddir}/mesa-libclc-install
+# Final runtime prefix is %{_prefix} (/usr); staging dir is only for temporary install/copy
+%global libclc_staging %{_builddir}/mesa-libclc-destdir
 
 Name:           mesa
 Summary:        Mesa graphics libraries (Custom build: i915, nvk, rusticl, nouveau, va)
-Version:        28.26
+Version:        28.27
 Release:        0.26118.git%{shortcommit}%{?dist}
 
 License:        MIT AND BSD-3-Clause AND SGI-B-2.0
@@ -278,21 +279,23 @@ NVIDIA NVK Vulkan driver and software rast driver.
 
 %build
 %if 0%{?with_opencl}
-# Build patched mesa-libclc locally for Rusticl SPIR-V targets
+# Configure with final runtime prefix (%{_prefix}) and stage into %{libclc_staging} via DESTDIR
+rm -rf %{libclc_staging}
 cmake -S %{_builddir}/mesa-libclc-%{libclc_branch} \
       -B %{_builddir}/mesa-libclc-build \
       -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX=%{libclc_staging} \
+      -DCMAKE_INSTALL_PREFIX=%{_prefix} \
+      -DCMAKE_INSTALL_LIBDIR=%{_lib} \
       -DLIBCLC_TARGETS_TO_BUILD="spirv-mesa3d-;spirv64-mesa3d-"
 ninja -C %{_builddir}/mesa-libclc-build %{?_smp_mflags}
-ninja -C %{_builddir}/mesa-libclc-build install
+DESTDIR=%{libclc_staging} ninja -C %{_builddir}/mesa-libclc-build install
 
-export PKG_CONFIG_PATH="%{libclc_staging}/share/pkgconfig:%{libclc_staging}/%{_lib}/pkgconfig:${PKG_CONFIG_PATH}"
+export PKG_CONFIG_PATH="%{libclc_staging}%{_datadir}/pkgconfig:%{libclc_staging}%{_libdir}/pkgconfig:${PKG_CONFIG_PATH}"
 echo "=== Checking mesa-libclc path ==="
-pkg-config --variable=libexecdir mesa-libclc
-pkg-config --modversion mesa-libclc
-ls -la %{libclc_staging}/share/mesa-clc/ || true
+pkg-config --variable=libexecdir mesa-libclc || true
+pkg-config --modversion mesa-libclc || true
+ls -la %{libclc_staging}%{_datadir}/mesa-clc/ || true
 %endif
 
 export RUSTFLAGS="%build_rustflags"
@@ -371,15 +374,14 @@ export MESON_PACKAGE_CACHE_DIR="%{cargo_registry}/"
 %meson_install
 
 %if 0%{?with_opencl}
-# Copy built mesa-libclc artifacts (SPIR-V / CLC files) into buildroot
-if [ -d "%{libclc_staging}/share/mesa-clc" ]; then
+# Copy staged mesa-libclc artifacts (built with %{_prefix}) into %{buildroot}
+if [ -d "%{libclc_staging}%{_datadir}/mesa-clc" ]; then
   install -d %{buildroot}%{_datadir}/mesa-clc
-  cp -av %{libclc_staging}/share/mesa-clc/* %{buildroot}%{_datadir}/mesa-clc/
+  cp -av %{libclc_staging}%{_datadir}/mesa-clc/* %{buildroot}%{_datadir}/mesa-clc/
 fi
 
-# Also copy any additional non-pkgconfig/non-cmake files placed under share/ or libexec/ by mesa-libclc
-if [ -d "%{libclc_staging}/share" ]; then
-  for d in %{libclc_staging}/share/*; do
+if [ -d "%{libclc_staging}%{_datadir}" ]; then
+  for d in %{libclc_staging}%{_datadir}/*; do
     base=$(basename "$d")
     if [ "$base" != "pkgconfig" ] && [ "$base" != "mesa-clc" ]; then
       install -d %{buildroot}%{_datadir}/"$base"
@@ -388,8 +390,8 @@ if [ -d "%{libclc_staging}/share" ]; then
   done
 fi
 
-if [ -d "%{libclc_staging}/%{_lib}" ]; then
-  for item in %{libclc_staging}/%{_lib}/*; do
+if [ -d "%{libclc_staging}%{_libdir}" ]; then
+  for item in %{libclc_staging}%{_libdir}/*; do
     base=$(basename "$item")
     if [ "$base" != "pkgconfig" ] && [ "$base" != "cmake" ]; then
       cp -av "$item" %{buildroot}%{_libdir}/
