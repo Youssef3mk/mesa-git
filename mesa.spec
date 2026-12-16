@@ -50,7 +50,7 @@
 Name:           mesa
 Summary:        Mesa graphics libraries (Custom build: i915, nvk, rusticl, nouveau, va)
 Version:        28.25
-Release:        0.26114.git%{shortcommit}%{?dist}
+Release:        0.26115.git%{shortcommit}%{?dist}
 
 License:        MIT AND BSD-3-Clause AND SGI-B-2.0
 URL:            http://www.mesa3d.org
@@ -119,11 +119,14 @@ BuildRequires:  pkgconfig(libva) >= 0.38.0
 %endif
 BuildRequires:  pkgconfig(libelf)
 BuildRequires:  pkgconfig(libglvnd) >= 1.3.2
+BuildRequires:  llvm >= 7.0.0
 BuildRequires:  llvm-devel >= 7.0.0
 
 # Dependencies for OpenCL (Rusticl) & NVK (Rust-based driver)
 %if 0%{?with_opencl} || 0%{?with_nvk}
+BuildRequires:  clang
 BuildRequires:  clang-devel
+BuildRequires:  spirv-llvm-translator
 BuildRequires:  pkgconfig(libclc)
 BuildRequires:  pkgconfig(SPIRV-Tools)
 BuildRequires:  pkgconfig(LLVMSPIRVLib)
@@ -282,6 +285,9 @@ ninja -C %{_builddir}/mesa-libclc-build %{?_smp_mflags}
 ninja -C %{_builddir}/mesa-libclc-build install
 
 export PKG_CONFIG_PATH="%{_builddir}/mesa-libclc-install/share/pkgconfig:%{_builddir}/mesa-libclc-install/%{_lib}/pkgconfig:${PKG_CONFIG_PATH}"
+echo "=== Checking libclc path ==="
+pkg-config --variable=datadir libclc
+pkg-config --modversion libclc
 %endif
 
 export RUSTFLAGS="%build_rustflags"
