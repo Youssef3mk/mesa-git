@@ -47,9 +47,11 @@
 %global shortcommit 75f1cf6
 %global libclc_branch llvm_22
 
+%global libclc_staging %{_builddir}/mesa-libclc-install
+
 Name:           mesa
 Summary:        Mesa graphics libraries (Custom build: i915, nvk, rusticl, nouveau, va)
-Version:        28.25
+Version:        28.26
 Release:        0.26118.git%{shortcommit}%{?dist}
 
 License:        MIT AND BSD-3-Clause AND SGI-B-2.0
@@ -128,7 +130,9 @@ BuildRequires:  clang
 BuildRequires:  clang-devel
 BuildRequires:  spirv-llvm-translator
 BuildRequires:  spirv-llvm-translator-tools
+%if !0%{?with_opencl}
 BuildRequires:  pkgconfig(libclc)
+%endif
 BuildRequires:  pkgconfig(SPIRV-Tools)
 BuildRequires:  pkgconfig(LLVMSPIRVLib)
 BuildRequires:  bindgen
@@ -244,7 +248,6 @@ Provides:       libgbm-devel%{?_isa}
 %package libOpenCL
 Summary:        Mesa Rusticl OpenCL runtime library
 Requires:       ocl-icd%{?_isa}
-Requires:       libclc%{?_isa}
 Requires:       %{name}-libgbm%{?_isa} = %{?epoch:%{epoch}:}%{version}-%{release}
 Requires:       opencl-filesystem
 
@@ -280,16 +283,16 @@ cmake -S %{_builddir}/mesa-libclc-%{libclc_branch} \
       -B %{_builddir}/mesa-libclc-build \
       -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX=%{_builddir}/mesa-libclc-install \
+      -DCMAKE_INSTALL_PREFIX=%{libclc_staging} \
       -DLIBCLC_TARGETS_TO_BUILD="spirv-mesa3d-;spirv64-mesa3d-"
 ninja -C %{_builddir}/mesa-libclc-build %{?_smp_mflags}
 ninja -C %{_builddir}/mesa-libclc-build install
 
-export PKG_CONFIG_PATH="%{_builddir}/mesa-libclc-install/share/pkgconfig:%{_builddir}/mesa-libclc-install/%{_lib}/pkgconfig:${PKG_CONFIG_PATH}"
+export PKG_CONFIG_PATH="%{libclc_staging}/share/pkgconfig:%{libclc_staging}/%{_lib}/pkgconfig:${PKG_CONFIG_PATH}"
 echo "=== Checking mesa-libclc path ==="
 pkg-config --variable=libexecdir mesa-libclc
 pkg-config --modversion mesa-libclc
-ls -la %{_builddir}/mesa-libclc-install/share/mesa-clc/
+ls -la %{libclc_staging}/share/mesa-clc/ || true
 %endif
 
 export RUSTFLAGS="%build_rustflags"
@@ -367,6 +370,34 @@ export MESON_PACKAGE_CACHE_DIR="%{cargo_registry}/"
 %install
 %meson_install
 
+%if 0%{?with_opencl}
+# Copy built mesa-libclc artifacts (SPIR-V / CLC files) into buildroot
+if [ -d "%{libclc_staging}/share/mesa-clc" ]; then
+  install -d %{buildroot}%{_datadir}/mesa-clc
+  cp -av %{libclc_staging}/share/mesa-clc/* %{buildroot}%{_datadir}/mesa-clc/
+fi
+
+# Also copy any additional non-pkgconfig/non-cmake files placed under share/ or libexec/ by mesa-libclc
+if [ -d "%{libclc_staging}/share" ]; then
+  for d in %{libclc_staging}/share/*; do
+    base=$(basename "$d")
+    if [ "$base" != "pkgconfig" ] && [ "$base" != "mesa-clc" ]; then
+      install -d %{buildroot}%{_datadir}/"$base"
+      cp -av "$d"/* %{buildroot}%{_datadir}/"$base"/ 2>/dev/null || true
+    fi
+  done
+fi
+
+if [ -d "%{libclc_staging}/%{_lib}" ]; then
+  for item in %{libclc_staging}/%{_lib}/*; do
+    base=$(basename "$item")
+    if [ "$base" != "pkgconfig" ] && [ "$base" != "cmake" ]; then
+      cp -av "$item" %{buildroot}%{_libdir}/
+    fi
+  done
+fi
+%endif
+
 rm -vf %{buildroot}%{_libdir}/libGLX_mesa.so
 rm -vf %{buildroot}%{_libdir}/libEGL_mesa.so
 rm -vf %{buildroot}%{_libdir}/libGLES*
@@ -411,6 +442,8 @@ ln -s libGLX_mesa.so.0 %{buildroot}%{_libdir}/libGLX_system.so.0
 %files libOpenCL
 %{_libdir}/libRusticlOpenCL.so.*
 %{_sysconfdir}/OpenCL/vendors/rusticl.icd
+%dir %{_datadir}/mesa-clc
+%{_datadir}/mesa-clc/*
 
 %files libOpenCL-devel
 %{_libdir}/libRusticlOpenCL.so
