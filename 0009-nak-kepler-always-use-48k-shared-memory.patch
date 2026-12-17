@@ -1,0 +1,29 @@
+diff --git a/src/nouveau/compiler/nak/qmd.rs b/src/nouveau/compiler/nak/qmd.rs
+index d91d6a3..3004a15 100644
+--- a/src/nouveau/compiler/nak/qmd.rs
++++ b/src/nouveau/compiler/nak/qmd.rs
+@@ -311,15 +311,15 @@ mod qmd_0_6 {
+             let smem_size = smem_size.next_multiple_of(0x100);
+             set_field!(bv, cla0c0, QMDV00_06, SHARED_MEMORY_SIZE, smem_size);
+ 
+-            let l1_config = if smem_size <= (16 << 10) {
+-                cla0c0::QMDV00_06_L1_CONFIGURATION_DIRECTLY_ADDRESSABLE_MEMORY_SIZE_16KB
+-            } else if smem_size <= (32 << 10) {
+-                cla0c0::QMDV00_06_L1_CONFIGURATION_DIRECTLY_ADDRESSABLE_MEMORY_SIZE_32KB
+-            } else if smem_size <= (48 << 10) {
+-                cla0c0::QMDV00_06_L1_CONFIGURATION_DIRECTLY_ADDRESSABLE_MEMORY_SIZE_48KB
+-            } else {
+-                panic!("Invalid shared memory size");
+-            };
++            // Always use the largest shared memory carve-out.  Picking the
++            // smallest one that fits a single workgroup limits occupancy (a
++            // 16.6 KiB workgroup only gets one CTA per SM with the 32 KiB
++            // split) and Kepler does not cache global loads in L1 anyway.
++            // Using one configuration for every dispatch also avoids
++            // switching the L1 split between back-to-back dispatches.
++            assert!(smem_size <= (48 << 10), "Invalid shared memory size");
++            let l1_config =
++                cla0c0::QMDV00_06_L1_CONFIGURATION_DIRECTLY_ADDRESSABLE_MEMORY_SIZE_48KB;
+             set_field!(bv, cla0c0, QMDV00_06, L1_CONFIGURATION, l1_config);
+         }
+     }

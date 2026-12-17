@@ -1,0 +1,149 @@
+diff --git a/src/nouveau/compiler/nak/sm30_instr_latencies.rs b/src/nouveau/compiler/nak/sm30_instr_latencies.rs
+index 344dd327..06d73788 100644
+--- a/src/nouveau/compiler/nak/sm30_instr_latencies.rs
++++ b/src/nouveau/compiler/nak/sm30_instr_latencies.rs
+@@ -1,7 +1,9 @@
+ use bitview::{BitMutViewable, BitViewable, SetField};
+ use rustc_hash::FxHashMap;
+ 
+-use crate::ir::{Instr, InstrDeps, Label, Op, OpNop, Shader};
++use crate::ir::{
++    HasRegFile, Instr, InstrDeps, Label, MemSpace, Op, OpNop, RegFile, Shader,
++};
+ 
+ pub fn instr_latency(_sm: u8, op: &Op, _dst_idx: usize) -> u32 {
+     if op.is_fp64() {
+@@ -140,6 +142,9 @@ where
+         Some([0; 7].map(|_| instr_iter.next().unwrap_or(&filling_instr)))
+     };
+ 
++    let dual = kepler_dual_issue_flags(func);
++    let mut flat_i = 0_usize;
++
+     let mut encoded = Vec::new();
+     let mut prev_op = None;
+     while let Some(sched_chunk) = sched_chunk_gen() {
+@@ -154,7 +159,13 @@ where
+         for (i, instr) in sched_chunk.iter().enumerate() {
+             encoder.encode_instr(instr, &labels, &mut encoded);
+ 
+-            let sched = calc_instr_sched(prev_op, &instr.op, &instr.deps);
++            let mut sched = calc_instr_sched(prev_op, &instr.op, &instr.deps);
++            // 0x04: dual-issue this instruction together with the next one.
++            // The last slot of a sched group cannot pair across the group.
++            if i < 6 && dual.get(flat_i).copied().unwrap_or(false) {
++                sched = 0x04;
++            }
++            flat_i += 1;
+             bv.set_field(i * 8..(i + 1) * 8, sched);
+             prev_op = Some(&instr.op);
+         }
+@@ -166,3 +177,108 @@ where
+ 
+     encoded
+ }
++
++fn kepler_dual_issue_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("NAK_KEPLER_DUAL").map_or(true, |v| v != "0"))
++}
++
++fn kepler_regs(
++    instr: &Instr,
++    dsts: bool,
++) -> Vec<(RegFile, std::ops::Range<u32>)> {
++    let mut v = Vec::new();
++    if dsts {
++        for d in instr.dsts() {
++            if let Some(r) = d.as_reg() {
++                v.push((r.file(), r.idx_range()));
++            }
++        }
++    } else {
++        for s in instr.srcs() {
++            if let Some(r) = s.src_ref.as_reg() {
++                v.push((r.file(), r.idx_range()));
++            }
++        }
++    }
++    v
++}
++
++fn kepler_regs_overlap(
++    a: &[(RegFile, std::ops::Range<u32>)],
++    b: &[(RegFile, std::ops::Range<u32>)],
++) -> bool {
++    a.iter().any(|(fa, ra)| {
++        b.iter().any(|(fb, rb)| {
++            fa == fb && ra.start < rb.end && rb.start < ra.end
++        })
++    })
++}
++
++#[derive(PartialEq)]
++enum KeplerDualKind {
++    None,
++    FFma,
++    LdShared,
++}
++
++fn kepler_dual_kind(op: &Op) -> KeplerDualKind {
++    match op {
++        Op::FFma(_) => KeplerDualKind::FFma,
++        Op::Ld(ld) if ld.access.space == MemSpace::Shared => {
++            KeplerDualKind::LdShared
++        }
++        _ => KeplerDualKind::None,
++    }
++}
++
++/// For each instruction in program order: true if it is dual-issued with
++/// the following one. Only adjacent, independent pairs FFMA+FFMA,
++/// FFMA+LDS and LDS+FFMA in the same block are paired (conservative rules,
++/// verified on GK107).
++fn kepler_dual_issue_flags(func: &crate::ir::Function) -> Vec<bool> {
++    let instrs: Vec<(&Instr, bool)> = func
++        .blocks
++        .iter()
++        .flat_map(|b| {
++            let n = b.instrs.len();
++            b.instrs.iter().enumerate().map(move |(i, x)| (x, i + 1 == n))
++        })
++        .collect();
++    let mut flags = vec![false; instrs.len()];
++    if !kepler_dual_issue_enabled() {
++        return flags;
++    }
++    let mut i = 0;
++    while i + 1 < instrs.len() {
++        let (a, a_last_in_block) = instrs[i];
++        let (b, _) = instrs[i + 1];
++        let ka = kepler_dual_kind(&a.op);
++        let kb = kepler_dual_kind(&b.op);
++        let kinds_ok = (ka == KeplerDualKind::FFma
++            && kb != KeplerDualKind::None)
++            || (ka == KeplerDualKind::LdShared && kb == KeplerDualKind::FFma);
++        let ok = kinds_ok
++            && i % 7 != 6
++            && !a_last_in_block
++            && a.pred.is_true()
++            && b.pred.is_true()
++            && a.deps.delay == 1
++            && {
++                let ad = kepler_regs(a, true);
++                let asr = kepler_regs(a, false);
++                let bd = kepler_regs(b, true);
++                let bs = kepler_regs(b, false);
++                !kepler_regs_overlap(&ad, &bs)
++                    && !kepler_regs_overlap(&ad, &bd)
++                    && !kepler_regs_overlap(&asr, &bd)
++            };
++        if ok {
++            flags[i] = true;
++            i += 2;
++        } else {
++            i += 1;
++        }
++    }
++    flags
++}
