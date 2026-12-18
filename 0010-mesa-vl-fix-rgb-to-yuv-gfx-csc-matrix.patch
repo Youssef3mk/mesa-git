@@ -1,0 +1,13 @@
+--- a/src/gallium/auxiliary/vl/vl_compositor_proc.c
++++ b/src/gallium/auxiliary/vl/vl_compositor_proc.c
+@@ -97,6 +97,10 @@
+       /* RGB to YUV */
+       vl_csc_get_rgbyuv_matrix(param->out_matrix_coefficients, src->buffer_format, dst->buffer_format,
+                                param->in_color_range, param->out_color_range, &proc->cstate.rgb2yuv);
++      /* The graphics compositor reads csc_matrix, while the compute
++       * compositor uses rgb2yuv directly. */
++      vl_csc_get_rgbyuv_matrix(param->out_matrix_coefficients, src->buffer_format, dst->buffer_format,
++                               param->in_color_range, param->out_color_range, &proc->cstate.csc_matrix);
+    }
+ 
+    vl_csc_get_primaries_matrix(param->in_color_primaries, param->out_color_primaries,
