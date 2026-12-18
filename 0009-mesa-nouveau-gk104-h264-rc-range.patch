@@ -1,0 +1,137 @@
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc.c
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc.c
+@@ -183,6 +183,7 @@
+                       desc->picture_type == PIPE_H2645_ENC_PICTURE_TYPE_IDR;
+ 
+    const struct pipe_h264_enc_rate_control *rate = &desc->rate_ctrl[0];
++   unsigned active_qp_min = 0, active_qp_max = 51;
+ 
+    codec->error = 0;
+    codec->qp = inter ? desc->quant_p_frames : desc->quant_i_frames;
+@@ -221,6 +222,8 @@
+          rate->app_requested_qp_range ? rate->min_qp : 10;
+       const unsigned max_qp =
+          rate->app_requested_qp_range ? rate->max_qp : 51;
++      active_qp_min = min_qp;
++      active_qp_max = max_qp;
+ 
+       if (!rate->target_bitrate) {
+          codec->error = -EINVAL;
+@@ -256,6 +259,7 @@
+    } else if (rate->rate_ctrl_method ==
+               PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE) {
+       codec->rc_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE;
++      active_qp_min = active_qp_max = codec->qp;
+    } else {
+       codec->error = -ENOTSUP;
+    }
+@@ -327,6 +331,8 @@
+ 
+    codec->params = (struct nvenc_frame_params){
+       .qp = codec->qp,
++      .qp_min = active_qp_min,
++      .qp_max = active_qp_max,
+       .type = codec->picture_type,
+       .frame_num = codec->frame_idx,
+       .poc_lsb = desc->seq.pic_order_cnt_type == 0 ? (desc->pic_order_cnt & poc_mask) : 0u,
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
+@@ -83,6 +83,7 @@
+    struct buffer shared[SHARED_BUFFERS];
+    struct slot slots[NVENC_SLOTS];
+    unsigned width, height, coded_width, coded_height, pitch, level, init_qp;
++   unsigned frame_rate_num, frame_rate_den;
+    enum nvenc_profile profile;
+    unsigned sequence, frame_num, generation, frames, last_recon;
+    bool allocated, poisoned, has_reference;
+@@ -270,9 +271,24 @@
+    nouveau_nvenc_h264_set_picture_type(config, idr, !params->not_referenced,
+                                        frame_num, poc_lsb, idr_pic_id);
+ 
+-   for (unsigned i = 0; i < 3; i++)
+-      config->picture.rate_control.QP[i] = params->qp;
+-   config->slice.qp_avr = params->qp;
++   const unsigned qp_min = params->qp_min <= params->qp_max ? params->qp_min
++                                                             : params->qp_max;
++   const unsigned qp_max = params->qp_min <= params->qp_max ? params->qp_max
++                                                             : params->qp_min;
++   const unsigned qp = CLAMP(params->qp, qp_min, qp_max);
++
++   for (unsigned i = 0; i < 3; i++) {
++      config->picture.rate_control.QP[i] = qp;
++      config->picture.rate_control.minQP[i] = qp_min;
++      config->picture.rate_control.maxQP[i] = qp_max;
++   }
++   config->slice.qp_avr = qp;
++   config->slice.qp_slice_min = qp_min;
++   config->slice.qp_slice_max = qp_max;
++   config->picture.rate_control.framerate =
++      s->frame_rate_den ? (int)((s->frame_rate_num << 8) /
++                                s->frame_rate_den)
++                        : (30 << 8);
+ 
+    if (surface) {
+       nouveau_nvenc_h264_fill_surf_cfg(
+@@ -420,6 +436,8 @@
+    s->coded_height = (height + 15u) & ~15u;
+    s->pitch = (width + 63u) & ~63u;
+    s->init_qp = qp;
++   s->frame_rate_num = frame_rate_num;
++   s->frame_rate_den = frame_rate_den;
+    s->profile = profile;
+    s->level =
+       nouveau_nvenc_h264_level(width, height, frame_rate_num, frame_rate_den);
+@@ -784,6 +802,8 @@
+    uint32_t next_fn = (s->frame_num + 1u) & 0xffu;
+    return (struct nvenc_frame_params){
+       .qp = qp,
++      .qp_min = qp,
++      .qp_max = qp,
+       .type = type,
+       .frame_num = type == NVENC_PICTURE_IDR ? 0u : next_fn,
+       .poc_lsb = type == NVENC_PICTURE_IDR ? 0u : next_fn * 2u,
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h
+@@ -44,6 +44,7 @@
+ 
+ struct nvenc_frame_params {
+    unsigned qp;
++   uint8_t qp_min, qp_max;
+    enum nvenc_picture_type type;
+    uint32_t frame_num;
+    uint32_t poc_lsb;
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc_config.c
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_config.c
+@@ -37,7 +37,7 @@
+ 
+    config.slice.disable_deblocking_filter_idc = 0;
+    config.slice.force_intra = 0;
+-   config.slice.qp_slice_min = 0;
++   config.slice.qp_slice_min = 10;
+    config.slice.qp_slice_max = 51;
+ 
+    *output = config;
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c
+@@ -134,8 +134,8 @@
+ 
+    for (unsigned i = 0; i < 3; i++) {
+       picture->rate_control.QP[i] = qp;
+-      picture->rate_control.minQP[i] = qp;
+-      picture->rate_control.maxQP[i] = qp;
++      picture->rate_control.minQP[i] = 10;
++      picture->rate_control.maxQP[i] = 51;
+       picture->rate_control.rhopbi[i] = 1 << 8;
+    }
+    picture->rate_control.framerate = 30;
+@@ -146,8 +146,8 @@
+ 
+    config->slice.num_mb = (width / 16) * (height / 16);
+    config->slice.qp_avr = qp;
+-   config->slice.qp_slice_min = qp;
+-   config->slice.qp_slice_max = qp;
++   config->slice.qp_slice_min = 10;
++   config->slice.qp_slice_max = 51;
+    config->slice.force_intra = 0;
+    config->slice.disable_deblocking_filter_idc = 0;
+    config->md.force_ipcm = force_ipcm;
