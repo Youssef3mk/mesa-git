@@ -1,0 +1,307 @@
+diff -ruN a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c	2026-12-18 23:39:06.466310489 +0200
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.c	2026-12-18 23:39:06.467500889 +0200
+@@ -35,7 +35,6 @@
+ 
+ #define NVENC_SLOTS 4
+ #define NVENC_TIMEOUT_NS 5000000000ull
+-#define NVENC_DEFAULT_HIST_SIZE (0xc0000u)
+ 
+ enum slot_buffer {
+    SLOT_PUSH,
+@@ -139,6 +138,46 @@
+    return (uint64_t)time.tv_sec * 1000000000 + time.tv_nsec;
+ }
+ 
++static unsigned
++nvenc_align_up(unsigned value, unsigned alignment)
++{
++   return (value + alignment - 1u) & ~(alignment - 1u);
++}
++
++struct nvenc_buffer_sizes {
++   size_t input;
++   size_t recon;
++   size_t history;
++   size_t coloc;
++   size_t mepred;
++   size_t bitstream;
++};
++
++static void
++nvenc_buffer_sizes(unsigned coded_width, unsigned coded_height, unsigned pitch,
++                   struct nvenc_buffer_sizes *sizes)
++{
++   const uint64_t mbs = (uint64_t)(coded_width / 16u) * (coded_height / 16u);
++
++   /* 2-GOB input layout: 64x8 GOBs paired into 64x16 blocks, with the
++    * chroma plane rounded up to a whole GOB row. */
++   sizes->input =
++      (size_t)pitch * (nvenc_align_up(coded_height, 16u) +
++                       nvenc_align_up(coded_height / 2u, 16u));
++   /* Reference/reconstructed frames use 16x16 tiles and need the same
++    * 32-row rounding observed on class 0x90b7. */
++   sizes->recon =
++      (size_t)pitch * (nvenc_align_up(coded_height, 32u) +
++                       nvenc_align_up(coded_height / 2u, 32u));
++   /* Documented minimum from nvenc_h264_pic_control_s validation. */
++   sizes->history = (size_t)(mbs * H264_HIST_BLOCK_SIZE + 4096u);
++   /* COLOC and MEPRED metadata: 64 and 4 bytes per macroblock. */
++   sizes->coloc = (size_t)(mbs * 64u + 4096u);
++   sizes->mepred = (size_t)(mbs * 4u + 4096u);
++   /* Worst-case H.264 bitstream: 2 bytes per pixel plus headers. */
++   sizes->bitstream = (size_t)coded_width * coded_height * 2u + 4096u;
++}
++
+ static int
+ allocate(int fd, struct buffer *buffer, size_t bytes, uint32_t domain)
+ {
+@@ -232,8 +271,13 @@
+ static int
+ make_config(struct nvenc_backend *s, struct slot *slot, unsigned qp)
+ {
++   struct nvenc_buffer_sizes sizes;
++
++   nvenc_buffer_sizes(s->coded_width, s->coded_height, s->pitch, &sizes);
+    int ret =
+-      nvenc_make_config(s->coded_width, s->coded_height, qp, &slot->config);
++      nvenc_make_config(s->coded_width, s->coded_height, qp,
++                        (unsigned)sizes.bitstream, (unsigned)sizes.history,
++                        &slot->config);
+    if (ret) {
+       mesa_loge("NVENC config generation failed: %d", ret);
+       return ret;
+@@ -249,8 +293,6 @@
+                                     s->coded_width, s->coded_height, s->pitch,
+                                     true, 0, 0);
+ 
+-   slot->config.picture.pic_control.hist_buf_size = NVENC_DEFAULT_HIST_SIZE;
+-   slot->config.picture.pic_control.bitstream_buf_size = 4u << 20;
+    apply_stream_fields(s, &slot->config, NULL);
+    slot->qp = qp;
+    return 0;
+@@ -417,8 +459,9 @@
+                      enum nvenc_profile profile,
+                      struct nvenc_backend **output)
+ {
+-   if (fd < 0 || !output || *output || width < 160 || width > 1920 ||
+-       height < 96 || height > 1088 || (width & 1) || (height & 1) || qp > 51) {
++   if (fd < 0 || !output || *output || width < NVENC_MIN_WIDTH ||
++       width > NVENC_MAX_WIDTH || height < NVENC_MIN_HEIGHT ||
++       height > NVENC_MAX_HEIGHT || (width & 1) || (height & 1) || qp > 51) {
+       mesa_loge("NVENC invalid init args: fd=%d output=%p current=%p "
+                 "size=%ux%u qp=%u profile=%d",
+                 fd, (void *)output, output ? (void *)*output : NULL,
+@@ -432,7 +475,7 @@
+    pthread_mutex_init(&s->mutex, NULL);
+    s->width = width;
+    s->height = height;
+-   s->coded_width = (width + 15u) & ~15u;
++   s->coded_width = MAX2((width + 15u) & ~15u, 32u);
+    s->coded_height = (height + 15u) & ~15u;
+    s->pitch = (width + 63u) & ~63u;
+    s->init_qp = qp;
+@@ -452,8 +495,15 @@
+       mesa_loge("NVENC channel/class initialization failed: %d", ret);
+       goto fail;
+    }
++   struct nvenc_buffer_sizes sizes;
++   nvenc_buffer_sizes(s->coded_width, s->coded_height, s->pitch, &sizes);
+    for (unsigned i = 0; i < SHARED_BUFFERS; i++) {
+-      ret = allocate(s->fd, &s->shared[i], 4u << 20, shared_domain(i));
++      const size_t bytes =
++         i == SHARED_HISTORY   ? sizes.history
++         : i <= SHARED_RECON1  ? sizes.recon
++         : i <= SHARED_COLOC1  ? sizes.coloc
++                               : sizes.mepred;
++      ret = allocate(s->fd, &s->shared[i], bytes, shared_domain(i));
+       if (ret) {
+          mesa_loge("NVENC shared buffer allocation %u failed: %d", i, ret);
+          goto fail;
+@@ -461,9 +511,21 @@
+    }
+    for (unsigned i = 0; i < NVENC_SLOTS; i++) {
+       for (unsigned j = 0; j < SLOT_BUFFERS; j++) {
+-         size_t size = j <= SLOT_CONFIG ? 4096u : (4u << 20);
+-         if (j == SLOT_STATUS)
++         size_t size;
++         switch (j) {
++         case SLOT_INPUT:
++            size = sizes.input;
++            break;
++         case SLOT_BITSTREAM:
++            size = sizes.bitstream;
++            break;
++         case SLOT_STATUS:
+             size = (sizeof(nvenc_stat_data_s) + 4095u) & ~(size_t)4095u;
++            break;
++         default:
++            size = 4096u;
++            break;
++         }
+          ret = allocate(s->fd, &s->slots[i].buffers[j], size, slot_domain(j));
+          if (ret) {
+             mesa_loge("NVENC slot buffer allocation slot=%u buffer=%u "
+@@ -752,9 +814,11 @@
+                      params->poc_lsb, params->idr_pic_id);
+ 
+    if (surface) {
+-      ret = surface_wait(s->fd, surface->handle);
+-      if (ret)
+-         goto done;
++      if (!params->surface_synced) {
++         ret = surface_wait(s->fd, surface->handle);
++         if (ret)
++            goto done;
++      }
+    } else {
+       /* Configure input_cfg before upload() reads chroma_top_frm_offset. */
+       slot->config = config;
+@@ -903,8 +967,9 @@
+    nvenc_pic_stat_s stat;
+    memcpy(&stat, slot->buffers[SLOT_STATUS].map, sizeof(stat));
+    unsigned coded = 0;
+-   if (!nouveau_nvenc_h264_idr_feedback(&stat, true, ticket->seq, 4u << 20,
+-                                        &coded)) {
++   if (!nouveau_nvenc_h264_idr_feedback(
++          &stat, true, ticket->seq,
++          slot->config.picture.pic_control.bitstream_buf_size, &coded)) {
+       const uint32_t *words = (const uint32_t *)&stat;
+       mesa_loge("NVENC status rejected: index=%u/%u status=0x%x err=0x%x "
+                 "slices=%u type=%u bits=%u",
+diff -ruN a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h	2026-12-18 23:39:06.468634299 +0200
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_backend.h	2026-12-18 23:39:06.469646676 +0200
+@@ -9,7 +9,13 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+-#define NVENC_MAX_OUTPUT ((4u << 20) + 256u)
++#define NVENC_MIN_WIDTH 16u
++#define NVENC_MIN_HEIGHT 16u
++#define NVENC_MAX_WIDTH 4096u
++#define NVENC_MAX_HEIGHT 4096u
++#define NVENC_MAX_MACROBLOCKS                                                  \
++   ((NVENC_MAX_WIDTH / 16u) * (NVENC_MAX_HEIGHT / 16u))
++#define NVENC_MAX_OUTPUT ((NVENC_MAX_WIDTH * NVENC_MAX_HEIGHT * 2u) + 4096u)
+ 
+ struct nouveau_nvenc_h264_config;
+ 
+@@ -59,6 +65,7 @@
+    int8_t second_chroma_qp_index_offset;
+    bool not_referenced;
+    bool emit_driver_headers;
++   bool surface_synced;
+ };
+ 
+ struct nvenc_ticket {
+@@ -68,6 +75,7 @@
+ };
+ 
+ int nvenc_make_config(unsigned width, unsigned height, unsigned qp,
++                      unsigned bitstream_bytes, unsigned history_bytes,
+                       struct nouveau_nvenc_h264_config *output);
+ 
+ int nvenc_backend_create(int fd, unsigned width, unsigned height, unsigned qp,
+diff -ruN a/src/gallium/drivers/nouveau/nouveau_nvenc.c b/src/gallium/drivers/nouveau/nouveau_nvenc.c
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc.c	2026-12-18 23:39:06.463927557 +0200
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc.c	2026-12-18 23:39:06.465126364 +0200
+@@ -21,6 +21,7 @@
+ #include "pipe/p_context.h"
+ #include "util/list.h"
+ #include "util/log.h"
++#include "util/macros.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_debug.h"
+ #include "util/u_dynarray.h"
+@@ -114,15 +115,15 @@
+       return profile != PIPE_VIDEO_PROFILE_MPEG4_AVC_BASELINE &&
+              profile != PIPE_VIDEO_PROFILE_MPEG4_AVC_CONSTRAINED_BASELINE;
+    case PIPE_VIDEO_CAP_MAX_WIDTH:
+-      return 1920;
++      return NVENC_MAX_WIDTH;
+    case PIPE_VIDEO_CAP_MAX_HEIGHT:
+-      return 1088;
++      return NVENC_MAX_HEIGHT;
+    case PIPE_VIDEO_CAP_MIN_WIDTH:
+-      return 160;
++      return NVENC_MIN_WIDTH;
+    case PIPE_VIDEO_CAP_MIN_HEIGHT:
+-      return 96;
++      return NVENC_MIN_HEIGHT;
+    case PIPE_VIDEO_CAP_MAX_MACROBLOCKS:
+-      return 8160;
++      return NVENC_MAX_MACROBLOCKS;
+    case PIPE_VIDEO_CAP_ENC_SUPPORTS_FEEDBACK_METADATA:
+       return PIPE_VIDEO_FEEDBACK_METADATA_TYPE_ENCODE_RESULT |
+              PIPE_VIDEO_FEEDBACK_METADATA_TYPE_AVERAGE_FRAME_QP;
+@@ -390,13 +391,15 @@
+ 
+    const struct nv50_miptree *luma = nv50_miptree(resources[0]);
+    const struct nv50_miptree *chroma = nv50_miptree(resources[1]);
+-   const unsigned coded_width = align(codec->backend_width, 16);
++   const unsigned coded_width = MAX2(align(codec->backend_width, 16), 32u);
+    const unsigned coded_height = align(codec->backend_height, 16);
+    const uint32_t tile_mode = luma->level[0].tile_mode;
+    const unsigned pitch = luma->level[0].pitch;
+ 
+    if (!luma->base.bo || luma->base.bo != chroma->base.bo ||
+        luma->base.domain != NOUVEAU_BO_VRAM ||
++       luma->base.base.width0 < coded_width ||
++       luma->base.base.height0 < coded_height ||
+        (tile_mode & ~0x30u) != 0u ||
+        chroma->level[0].tile_mode != tile_mode ||
+        pitch < coded_width || (pitch & 63u) ||
+@@ -528,6 +531,7 @@
+             codec->zero_copy_disabled = true;
+             mesa_logw("zero-copy input sync timed out; using upload path");
+          } else {
++            codec->params.surface_synced = true;
+             feedback->error = nvenc_backend_submit_ex(
+                codec->backend, NULL, 0, NULL, 0, &surface, &codec->params,
+                &feedback->ticket);
+diff -ruN a/src/gallium/drivers/nouveau/nouveau_nvenc_config.c b/src/gallium/drivers/nouveau/nouveau_nvenc_config.c
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc_config.c	2026-12-18 23:39:06.470696385 +0200
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_config.c	2026-12-18 23:39:06.471796421 +0200
+@@ -11,15 +11,16 @@
+ 
+ int
+ nvenc_make_config(unsigned width, unsigned height, unsigned qp,
++                  unsigned bitstream_bytes, unsigned history_bytes,
+                   struct nouveau_nvenc_h264_config *output)
+ {
+-   if (!output || qp > 51 || width < 128 || width > 1920 || height < 96 ||
+-       height > 1088 || (width & 15) || (height & 15))
++   if (!output || qp > 51 || width < 32 || width > 4096 || height < 16 ||
++       height > 4096 || (width & 15) || (height & 15))
+       return -EINVAL;
+ 
+    struct nouveau_nvenc_h264_config config;
+-   if (!nouveau_nvenc_h264_idr_config(&config, width, height, qp, 4u << 20,
+-                                      4u << 20, false))
++   if (!nouveau_nvenc_h264_idr_config(&config, width, height, qp,
++                                      bitstream_bytes, history_bytes, false))
+       return -EIO;
+ 
+    nouveau_nvenc_90b7_apply_defaults(&config, true);
+diff -ruN a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c
+--- a/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c	2026-12-18 23:39:06.472838625 +0200
++++ b/src/gallium/drivers/nouveau/nouveau_nvenc_h264.c	2026-12-18 23:39:06.473921537 +0200
+@@ -91,7 +91,7 @@
+                               unsigned bitstream_bytes, unsigned history_bytes,
+                               bool force_ipcm)
+ {
+-   if (!config || width < 128 || height < 96 || width > 1920 || height > 1088 ||
++   if (!config || width < 32 || height < 16 || width > 4096 || height > 4096 ||
+        (width & 15) || (height & 15) || qp > 51 ||
+        bitstream_bytes < (uint64_t)width * height * 2 + 4096 ||
+        history_bytes < (uint64_t)(width / 16) * (height / 16) * H264_HIST_BLOCK_SIZE + 4096)
+@@ -299,7 +299,7 @@
+    unsigned width = picture->input_cfg.frame_width_minus1 + 1;
+    unsigned height = picture->input_cfg.frame_height_minus1 + 1;
+    if (picture->magic != NV_MSENC_DRV_MAGIC_VALUE ||
+-       width < 128 || width > 1920 || height < 96 || height > 1088 ||
++       width < 32 || width > 4096 || height < 16 || height > 4096 ||
+        (width & 15) || (height & 15) ||
+        visible_width > width || visible_height > height ||
+        (visible_width & 1) || (visible_height & 1) ||

@@ -74,8 +74,9 @@ Patch7:         0005-mesa-nouveau-nir-rusticl-compute-fixes.patch
 Patch8:         0006-mesa-nouveau-kepler-user-constbuf-upload.patch
 Patch9:         0007-mesa-nouveau-opencl-format-bindings.patch
 Patch10:        0008-mesa-nouveau-ptimer-get-timestamp.patch
-#Patch11:        0009-mesa-nouveau-gk104-h264-rc-range.patch
+Patch11:        0009-mesa-nouveau-gk104-h264-rc-range.patch
 Patch12:        0010-mesa-vl-fix-rgb-to-yuv-gfx-csc-matrix.patch
+Patch13:        0011-mesa-nouveau-gk104-h264-encode-limits-perf.patch
 
 BuildRequires:  meson >= 1.7.0
 BuildRequires:  gcc
