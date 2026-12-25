@@ -1,0 +1,76 @@
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
+@@ -447,6 +447,28 @@
+       FREE(screen->pm.prog);
+    }
+ 
++   /*
++    * Ensure all commands submitted on the screen channel (including screen
++    * init and subchannel object setup) have completed on the GPU before
++    * unreferencing screen BOs or destroying nvsw/engine objects.
++    */
++   if (screen->base.pushbuf && screen->fence.bo) {
++      struct nouveau_pushbuf *push = screen->base.pushbuf;
++      PUSH_SPACE(push, 5);
++      PUSH_REF1(push, screen->fence.bo, NOUVEAU_BO_GART | NOUVEAU_BO_RDWR);
++      if (screen->eng3d) {
++         BEGIN_NVC0(push, NVC0_3D(QUERY_ADDRESS_HIGH), 4);
++         PUSH_DATAh(push, screen->fence.bo->offset + 16);
++         PUSH_DATA (push, screen->fence.bo->offset + 16);
++         PUSH_DATA (push, 0);
++         PUSH_DATA (push, NVC0_3D_QUERY_GET_FENCE | NVC0_3D_QUERY_GET_SHORT |
++                    (0xf << NVC0_3D_QUERY_GET_UNIT__SHIFT));
++      }
++      PUSH_KICK(push);
++      BO_WAIT(&screen->base, screen->fence.bo, NOUVEAU_BO_RDWR,
++              screen->base.client);
++   }
++
+    nouveau_bo_ref(NULL, &screen->text);
+    nouveau_bo_ref(NULL, &screen->uniform_bo);
+    nouveau_bo_ref(NULL, &screen->tls);
+@@ -719,6 +741,8 @@
+ 
+    /* update the code segment setup */
+    if (screen->eng3d->oclass < GV100_3D_CLASS) {
++      PUSH_REF1(push, screen->text,
++                NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RD);
+       BEGIN_NVC0(push, NVC0_3D(CODE_ADDRESS_HIGH), 2);
+       PUSH_DATAh(push, screen->text->offset);
+       PUSH_DATA (push, screen->text->offset);
+@@ -1070,6 +1094,7 @@
+    if (ret)
+       FAIL_SCREEN_INIT("Error allocating TLS area: %d\n", ret);
+ 
++   PUSH_REF1 (push, screen->tls, NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RDWR);
+    BEGIN_NVC0(push, NVC0_3D(TEMP_ADDRESS_HIGH), 4);
+    PUSH_DATAh(push, screen->tls->offset);
+    PUSH_DATA (push, screen->tls->offset);
+@@ -1090,6 +1115,8 @@
+       if (ret)
+          FAIL_SCREEN_INIT("Error allocating poly cache BO: %d\n", ret);
+ 
++      PUSH_REF1 (push, screen->poly_cache,
++                 NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RDWR);
+       BEGIN_NVC0(push, NVC0_3D(VERTEX_QUARANTINE_ADDRESS_HIGH), 3);
+       PUSH_DATAh(push, screen->poly_cache->offset);
+       PUSH_DATA (push, screen->poly_cache->offset);
+@@ -1101,6 +1128,7 @@
+    if (ret)
+       FAIL_SCREEN_INIT("Error allocating txc BO: %d\n", ret);
+ 
++   PUSH_REF1 (push, screen->txc, NV_VRAM_DOMAIN(&screen->base) | NOUVEAU_BO_RD);
+    BEGIN_NVC0(push, NVC0_3D(TIC_ADDRESS_HIGH), 3);
+    PUSH_DATAh(push, screen->txc->offset);
+    PUSH_DATA (push, screen->txc->offset);
+@@ -1286,7 +1314,10 @@
+       PUSH_DATA (push, 0x00000008);
+    }
+ 
++   PUSH_REF1(push, screen->fence.bo, NOUVEAU_BO_GART | NOUVEAU_BO_RDWR);
+    PUSH_KICK (push);
++   BO_WAIT(&screen->base, screen->fence.bo, NOUVEAU_BO_RDWR,
++           screen->base.client);
+ 
+    screen->tic.entries = CALLOC(
+          NVC0_TIC_MAX_ENTRIES + NVC0_TSC_MAX_ENTRIES + NVE4_IMG_MAX_HANDLES,
