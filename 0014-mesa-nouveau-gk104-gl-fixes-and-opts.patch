@@ -54,7 +54,7 @@
 +      PUSH_DATAh(push, buf->address + offset + 4);
 +      PUSH_DATA (push, buf->address + offset + 4);
 +      PUSH_DATA (push, 0);
-+      PUSH_DATA (push, 0x1000);
++      PUSH_DATA (push, NVC0_3D_QUERY_GET_SHORT);
 +   }
 +
     util_range_add(&buf->base, &buf->valid_buffer_range, offset,
