@@ -1,0 +1,93 @@
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c
+@@ -818,13 +818,15 @@
+    uint32_t offset = buf->offset + indirect->offset;
+    struct nvc0_screen *screen = nvc0->screen;
+ 
+-   PUSH_SPACE(push, 7);
++   PUSH_SPACE(push, 8);
+ 
+    /* must make FIFO wait for engines idle before continuing to process */
+    if ((buf->fence_wr && !nouveau_fence_signalled(buf->fence_wr)) ||
+        (buf_count && buf_count->fence_wr &&
+         !nouveau_fence_signalled(buf_count->fence_wr))) {
+       IMMED_NVC0(push, SUBC_3D(NV10_SUBCHAN_REF_CNT), 0);
++      if (screen->base.class_3d >= NVE4_3D_CLASS)
++         IMMED_NVC0(push, SUBC_COPY(NV10_SUBCHAN_REF_CNT), 0);
+    }
+ 
+    /* Queue things up to let the macros write params to the driver constbuf */
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_vbo_translate.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_vbo_translate.c
+@@ -511,7 +511,7 @@
+       uint32_t *count = nouveau_resource_map_offset(
+             &nvc0->base, buf_count, indirect->indirect_draw_count_offset,
+             NOUVEAU_BO_RD);
+-      draw_count = *count;
++      draw_count = MIN2(draw_count, *count);
+    }
+ 
+    uint8_t *buf_data = nouveau_resource_map_offset(
+@@ -534,6 +534,9 @@
+          single.instance_count = cmd->primCount;
+       }
+ 
++      if (!sdraw.count || !single.instance_count)
++         continue;
++
+       if (nvc0->vertprog->vp.need_draw_parameters) {
+          PUSH_SPACE(push, 9);
+          BEGIN_NVC0(push, NVC0_3D(CB_SIZE), 3);
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_query_hw.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_query_hw.c
+@@ -514,6 +514,19 @@
+    PUSH_DATAh(push, buf->address + offset);
+    PUSH_DATA (push, buf->address + offset);
+ 
++   if (result_type >= PIPE_QUERY_TYPE_I64 &&
++       ((flags & PIPE_QUERY_WAIT) || hq->state == NVC0_HW_QUERY_STATE_READY) &&
++       (q->type == PIPE_QUERY_OCCLUSION_PREDICATE ||
++        q->type == PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE ||
++        q->type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ||
++        q->type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE)) {
++      BEGIN_NVC0(push, NVC0_3D(QUERY_ADDRESS_HIGH), 4);
++      PUSH_DATAh(push, buf->address + offset + 4);
++      PUSH_DATA (push, buf->address + offset + 4);
++      PUSH_DATA (push, 0);
++      PUSH_DATA (push, 0x1000);
++   }
++
+    util_range_add(&buf->base, &buf->valid_buffer_range, offset,
+                   offset + (result_type >= PIPE_QUERY_TYPE_I64 ? 8 : 4));
+ 
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_peephole.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_peephole.cpp
+@@ -2967,7 +2967,8 @@
+       if ((it->offset >> 4) != (sym->reg.data.offset >> 4) ||
+           it->rel[0] != insn->getIndirect(0, 0) ||
+           it->fileIndex != sym->reg.fileIndex ||
+-          it->rel[1] != insn->getIndirect(0, 1))
++          it->rel[1] != insn->getIndirect(0, 1) ||
++          it->insn->perPatch != insn->perPatch)
+          continue;
+ 
+       if (it->offset < sym->reg.data.offset) {
+@@ -3100,6 +3101,9 @@
+    Record that;
+    that.set(ldst);
+ 
++   if (this->insn->perPatch != ldst->perPatch)
++      return false;
++
+    // This assumes that images/buffers can't overlap. They can.
+    // TODO: Plumb the restrict logic through, and only skip when it's a
+    // restrict situation, or there can implicitly be no writes.
+@@ -3230,8 +3234,6 @@
+ 
+       if (ldst->getPredicate()) // TODO: handle predicated ld/st
+          continue;
+-      if (ldst->perPatch) // TODO: create separate per-patch lists
+-         continue;
+ 
+       if (isLoad) {
+          // if ld l[]/g[] look for previous store to eliminate the reload

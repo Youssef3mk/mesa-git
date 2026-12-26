@@ -1,0 +1,92 @@
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
+@@ -205,8 +205,8 @@
+    caps->min_texture_gather_offset = -32;
+    caps->max_texture_gather_offset = 31;
+    caps->max_texel_buffer_elements = 128 * 1024 * 1024;
+-   caps->glsl_feature_level = 430;
+-   caps->glsl_feature_level_compatibility = 430;
++   caps->glsl_feature_level = 460;
++   caps->glsl_feature_level_compatibility = 460;
+    caps->fs_sample_variables = true;
+    caps->max_render_targets = 8;
+    caps->max_dual_source_render_targets = 1;
+@@ -369,8 +369,17 @@
+    caps->pci_device = dev->info.pci.dev;
+    caps->pci_function = dev->info.pci.func;
+ 
+-   caps->opencl_integer_functions = false; /* could be done */
+-   caps->integer_multiply_32x16 = false; /* could be done */
++   caps->opencl_integer_functions = true;
++   caps->integer_multiply_32x16 = true;
++   if (class_3d >= NVE4_3D_CLASS) {
++      caps->shader_subgroup_size = 32;
++      caps->shader_subgroup_supported_stages = BITFIELD_MASK(MESA_SHADER_COMPUTE + 1);
++      caps->shader_subgroup_supported_features =
++         PIPE_SHADER_SUBGROUP_FEATURE_BASIC |
++         PIPE_SHADER_SUBGROUP_FEATURE_VOTE |
++         PIPE_SHADER_SUBGROUP_FEATURE_BALLOT;
++      caps->shader_subgroup_quad_all_stages = false;
++   }
+    caps->map_unsynchronized_thread_safe = false; /* when we fix MT stuff */
+    caps->alpha_to_coverage_dither_control = false; /* TODO */
+    caps->shader_atomic_int64 = false; /* TODO */
+--- a/src/gallium/drivers/nouveau/codegen/nv50_ir_from_nir.cpp
++++ b/src/gallium/drivers/nouveau/codegen/nv50_ir_from_nir.cpp
+@@ -2101,8 +2101,23 @@
+          tmp = getSrc(&insn->src[1], 0);
+ 
+       for (uint8_t i = 0; i < dest_components; ++i) {
+-         mkOp3(OP_SHFL, dType, newDefs[i], getSrc(&insn->src[0], i), tmp, mkImm(0x1f))
+-            ->subOp = NV50_IR_SUBOP_SHFL_IDX;
++         Value *src = getSrc(&insn->src[0], i);
++         if (typeSizeof(dType) == 8) {
++            Value *lo = getSSA();
++            Value *hi = getSSA();
++            Value *shfl_lo = getSSA();
++            Value *shfl_hi = getSSA();
++            Instruction *split = mkOp1(OP_SPLIT, TYPE_U64, lo, src);
++            split->setDef(1, hi);
++            mkOp3(OP_SHFL, TYPE_U32, shfl_lo, lo, tmp, mkImm(0x1f))
++               ->subOp = NV50_IR_SUBOP_SHFL_IDX;
++            mkOp3(OP_SHFL, TYPE_U32, shfl_hi, hi, tmp, mkImm(0x1f))
++               ->subOp = NV50_IR_SUBOP_SHFL_IDX;
++            mkOp2(OP_MERGE, dType, newDefs[i], shfl_lo, shfl_hi);
++         } else {
++            mkOp3(OP_SHFL, dType, newDefs[i], src, tmp, mkImm(0x1f))
++               ->subOp = NV50_IR_SUBOP_SHFL_IDX;
++         }
+       }
+       break;
+    }
+@@ -2446,7 +2461,7 @@
+             bar->subOp = NV50_IR_SUBOP_MEMBAR(M, CTA);
+       }
+ 
+-      if (exec_scope != SCOPE_NONE &&
++      if (exec_scope > SCOPE_SUBGROUP &&
+           !(exec_scope == SCOPE_WORKGROUP && nir->info.stage == MESA_SHADER_TESS_CTRL)) {
+          Instruction *bar = mkOp2(OP_BAR, TYPE_U32, NULL, mkImm(0), mkImm(0));
+          bar->fixed = 1;
+@@ -2670,6 +2685,13 @@
+       mkOp1(getOperation(op), dType, newDefs[0], getSrc(&insn->src[0]));
+       break;
+    }
++   case nir_op_uclz: {
++      DEFAULT_CHECKS;
++      LValues &newDefs = convert(&insn->def);
++      Value *bfind = mkOp1v(OP_BFIND, TYPE_U32, getSSA(), getSrc(&insn->src[0]));
++      mkOp2(OP_SUB, TYPE_U32, newDefs[0], mkImm(31), bfind);
++      break;
++   }
+    case nir_op_fround_even: {
+       DEFAULT_CHECKS;
+       LValues &newDefs = convert(&insn->def);
+@@ -3575,6 +3597,7 @@
+    op.lower_device_index_to_zero = true;
+    op.lower_wpos_pntc = false; // TODO
+    op.lower_hadd = true; // TODO
++   op.lower_hadd64 = true;
+    op.lower_uadd_sat = true; // TODO
+    op.lower_usub_sat = true; // TODO
+    op.lower_iadd_sat = true; // TODO

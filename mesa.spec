@@ -52,7 +52,7 @@
 
 Name:           mesa
 Summary:        Mesa graphics libraries (Custom build: i915, nvk, rusticl, nouveau, va)
-Version:        28.35
+Version:        28.36
 Release:        0.26113.git%{shortcommit}%{?dist}
 
 License:        MIT AND BSD-3-Clause AND SGI-B-2.0
@@ -78,6 +78,8 @@ Patch11:        0009-mesa-nouveau-gk104-h264-rc-range.patch
 Patch12:        0010-mesa-vl-fix-rgb-to-yuv-gfx-csc-matrix.patch
 Patch13:        0011-mesa-nouveau-gk104-h264-encode-limits-perf.patch
 Patch14:        0012-mesa-nouveau-nvc0-screen-sync-destroy.patch
+Patch15:        0013-mesa-nouveau-gk104-opengl-4.6-features.patch
+Patch16:        0014-mesa-nouveau-gk104-gl-fixes-and-opts.patch
 
 BuildRequires:  meson >= 1.7.0
 BuildRequires:  gcc
